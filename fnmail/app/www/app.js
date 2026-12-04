@@ -22,8 +22,9 @@ var state = {
   refreshPending: false,
   syncTimer: null,
   refreshTimer: null,
-  mailSig: '',    // 邮箱指纹：后台刷新时用来判断有没有任何变化
-  mailTotal: 0    // 收件箱里的邮件总数：用来判断是不是「新到」了邮件
+  mailSig: '',      // 邮箱指纹：后台刷新时用来判断有没有任何变化
+  mailTotal: 0,     // 收件箱里的邮件总数
+  mailLatestId: null // 收件箱最新邮件 ID：精准识别新到达的未读邮件，避免同步历史已读信时误报
 };
 
 function $(sel, root) { return (root || document).querySelector(sel); }
@@ -62,8 +63,23 @@ function fmtSize(bytes) {
 function addrText(item) {
   if (!item) return '';
   if (typeof item === 'string') return item;
-  if (item.name && item.addr) return item.name + ' <' + item.addr + '>';
+  if (item.name && item.addr) {
+    var display = String(item.name);
+    if (/[,;，；<>"]/.test(display)) {
+      display = '"' + display.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+    }
+    return display + ' <' + item.addr + '>';
+  }
   return item.name || item.addr || '';
+}
+
+function extractAddrEmail(item) {
+  if (!item) return '';
+  if (typeof item === 'object') return String(item.addr || '').trim().toLowerCase();
+  var text = String(item).trim();
+  var m = text.match(/<([^<>]+)>/);
+  if (m && m[1]) return m[1].trim().toLowerCase();
+  return text.toLowerCase();
 }
 
 function addrList(list) {
@@ -78,10 +94,48 @@ function firstAddr(list) {
 
 function parseAddressInput(text) {
   if (!text) return [];
-  // 换行同样视为分隔符：收件人框是多行输入，按回车换行后仍能正确拆出每个地址。
-  return String(text).split(/[,;，；\r\n]/).map(function (part) {
-    return part.trim();
-  }).filter(function (part) { return part.length > 0; });
+  // 识别双引号与尖括号：避免将 "Last, First" <user@domain.com> 从逗号处截断。
+  var raw = String(text);
+  var out = [];
+  var buf = '';
+  var inQuote = false;
+  var angleDepth = 0;
+  for (var i = 0; i < raw.length; i++) {
+    var ch = raw.charAt(i);
+    if (inQuote) {
+      buf += ch;
+      if (ch === '\\' && i + 1 < raw.length) {
+        buf += raw.charAt(++i);
+      } else if (ch === '"') {
+        inQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === '<') {
+      angleDepth++;
+      buf += ch;
+      continue;
+    }
+    if (ch === '>' && angleDepth > 0) {
+      angleDepth--;
+      buf += ch;
+      continue;
+    }
+    if (angleDepth === 0 && (ch === ',' || ch === ';' || ch === '，' || ch === '；' || ch === '\r' || ch === '\n')) {
+      var trimmed = buf.trim();
+      if (trimmed) out.push(trimmed);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.trim()) out.push(buf.trim());
+  return out;
 }
 
 var FOLDER_ICONS = {
@@ -162,6 +216,16 @@ function openModal(html, options) {
   // 弹窗只在点击「关闭 / 取消」按钮时关闭：点击遮罩空白处不关闭，避免误触丢失已填内容。
   if (options.onMount) options.onMount(wrapper);
   return wrapper;
+}
+
+function requestCloseModal() {
+  if (!modalStack.length) return;
+  var top = modalStack[modalStack.length - 1];
+  if (top && top.options && typeof top.options.beforeClose === 'function') {
+    var allow = top.options.beforeClose(function () { closeModal(); });
+    if (allow === false) return;
+  }
+  closeModal();
 }
 
 function closeModal() {
@@ -262,11 +326,11 @@ function applyBoot(data) {
   state.boot = data;
   state.mailSig = mailboxSignature(data);
   state.mailTotal = inboxTotal(data);
+  state.mailLatestId = Number((data && data.unread && data.unread.latest_id) || 0);
   updateTitle();
 }
 
-/* 收件箱（含垃圾箱）里的邮件总数。新邮件到达只会让这个数变大，
-   而「发信后归档到已发送」「保存草稿」都不会影响它，因此用它判断有没有新来信。 */
+/* 收件箱（含垃圾箱）里的邮件总数。 */
 function inboxTotal(boot) {
   var sum = 0;
   ((boot && boot.folders) || []).forEach(function (folder) {
@@ -285,21 +349,22 @@ function mailboxSignature(boot) {
 }
 
 /* 后台轮询：邮件一到就自动刷新侧栏未读与右侧列表，不必用户手动点一下。
-   之前只重建了侧栏，右侧列表要等用户点账号 / 收件箱才会更新，所以看上去「收不到」新邮件。
    force 用于写信关闭后的补刷：无论指纹有没有变都重绘一次。 */
 function refreshMailbox(options) {
   options = options || {};
   if (!state.boot || !state.token) return Promise.resolve();
   if (deferRefreshWhileComposing()) return Promise.resolve();  // 写信期间不打断输入，关闭写信后再补刷
-  var prevTotal = state.mailTotal;
+  var prevLatestId = state.mailLatestId;
   return api('/api/bootstrap').then(function (data) {
     var changed = mailboxSignature(data) !== state.mailSig;
-    var arrived = inboxTotal(data) - prevTotal;
+    var nextLatestId = Number((data && data.unread && data.unread.latest_id) || 0);
     applyBoot(data);
     if (!changed && !options.force) return;
     renderSidebar();
     if (state.view === 'mail') loadMessages({ quiet: true });
-    if (arrived > 0) notifyNewMail(arrived);
+    if (prevLatestId !== null && nextLatestId > prevLatestId) {
+      notifyNewMail(prevLatestId);
+    }
   }).catch(function () { });
 }
 
@@ -342,6 +407,7 @@ function doLogout() {
     localStorage.removeItem(TOKEN_KEY);
     stopTimers();
     state.boot = null;
+    state.mailLatestId = null;
     document.title = '肥牛邮箱';
     state.list = null;
     state.current = null;
@@ -668,11 +734,15 @@ function showMailNotice(items, count) {
   for (var i = 0; i < cards.length - NOTIFY_CARD_MAX; i++) cards[i].remove();
 }
 
-/* 新邮件到达：页面内卡片始终提醒；已开启系统通知时，再补一条带发件人与主题的。 */
-function notifyNewMail(count) {
-  api('/api/messages', { params: { kind: 'inbox', filter: 'unread', page: 1, size: 3 } })
+/* 新邮件到达：仅针对 ID 大于上次基准的新未读收件箱邮件弹出提醒，避免同步历史已读邮件时误报。 */
+function notifyNewMail(sinceId) {
+  api('/api/messages', { params: { kind: 'inbox', filter: 'unread', page: 1, size: 20 } })
     .then(function (data) {
-      var items = (data && data.items) || [];
+      var items = ((data && data.items) || []).filter(function (item) {
+        return Number(item.id) > Number(sinceId || 0);
+      });
+      if (!items.length) return;
+      var count = items.length;
       var top = items[0] || null;
       showMailNotice(items, count);
       if (!notifyOn()) return;
@@ -686,13 +756,21 @@ function notifyNewMail(count) {
         });
       } catch (e) { }
     })
-    .catch(function () { showMailNotice([], count); });
+    .catch(function () { });
 }
 
 /* ===================================================================== 邮件列表 */
 
 function renderMail() {
   var pane = $('#listPane');
+  var curFolder = currentFolderRow();
+  var folderActions = '';
+  if (curFolder && curFolder.kind === 'custom') {
+    folderActions = '  <button class="btn small" data-act="rename-folder">重命名</button>' +
+      '  <button class="btn small danger" data-act="delete-folder">删除文件夹</button>';
+  } else if (curFolder && (curFolder.kind === 'trash' || curFolder.kind === 'junk')) {
+    folderActions = '  <button class="btn small danger" data-act="empty-folder">清空' + esc(curFolder.name) + '</button>';
+  }
   var html = '' +
     '<div class="list-toolbar">' +
     '  <div class="seg" id="filterSeg">' +
@@ -701,9 +779,10 @@ function renderMail() {
       return '<button data-filter="' + parts[0] + '"' + (state.filter === parts[0] ? ' class="is-active"' : '') + '>' + parts[1] + '</button>';
     }).join('') +
     '  </div>' +
-    '  <input class="search" id="searchInput" type="search" placeholder="搜索发件人、主题或正文" value="' + esc(state.query) + '">' +
+    '  <input class="search" id="searchInput" type="search" placeholder="搜索发件人、收件人、主题、正文或附件名" value="' + esc(state.query) + '">' +
     '  <button class="btn small" data-act="do-search">搜索</button>' +
     '  <div class="spacer"></div>' +
+    folderActions +
     '  <button class="btn small" data-act="sync-current">收取此账号</button>' +
     '  <button class="btn small" data-act="refresh-list">刷新</button>' +
     '</div>' +
@@ -866,6 +945,9 @@ function onListPaneClick(event) {
   if (target.closest('[data-act="do-search"]')) { doSearch(); return; }
   if (target.closest('[data-act="refresh-list"]')) { loadMessages(); return; }
   if (target.closest('[data-act="sync-current"]')) { syncCurrent(); return; }
+  if (target.closest('[data-act="rename-folder"]')) { promptRenameFolder(); return; }
+  if (target.closest('[data-act="delete-folder"]')) { promptDeleteFolder(); return; }
+  if (target.closest('[data-act="empty-folder"]')) { promptEmptyFolder(); return; }
 
   var row = target.closest('.msg-row');
   if (row) openMessage(Number(row.dataset.id));
@@ -1023,6 +1105,7 @@ function renderReader() {
     '</div>' +
     '<div class="read-actions">' +
     '  <button class="btn small primary" data-act="reply">回复</button>' +
+    '  <button class="btn small" data-act="reply-all">回复全部</button>' +
     '  <button class="btn small" data-act="forward">转发</button>' +
     '  <button class="btn small" data-act="toggle-star">' + (msg.is_starred ? '★ 取消星标' : '☆ 加星标') + '</button>' +
     '  <button class="btn small" data-act="toggle-read">标记为' + (msg.is_read ? '未读' : '已读') + '</button>' +
@@ -1053,6 +1136,52 @@ function renderReader() {
   }
   head.innerHTML = html;
   ensureBodyFrame(bodyUrl);
+}
+
+function replyTargetText(msg) {
+  var rt = String((msg && msg.reply_to) || '').trim();
+  if (rt) return rt;
+  return addrText(msg && msg.from);
+}
+
+function buildReplyAllTargets(msg) {
+  var selfEmail = String((msg && msg.account_email) || '').trim().toLowerCase();
+  if (!selfEmail && state.boot && state.boot.accounts) {
+    var acc = state.boot.accounts.filter(function (a) { return a.id === msg.account_id; })[0];
+    if (acc && acc.email) selfEmail = String(acc.email).trim().toLowerCase();
+  }
+  var seen = {};
+  if (selfEmail) seen[selfEmail] = true;
+
+  var toOut = [];
+  var ccOut = [];
+  function pushUnique(targetArr, entry) {
+    var formatted = typeof entry === 'string' ? entry.trim() : addrText(entry);
+    if (!formatted) return;
+    var mail = extractAddrEmail(entry) || formatted.toLowerCase();
+    if (seen[mail]) return;
+    seen[mail] = true;
+    targetArr.push(formatted);
+  }
+
+  var fromMail = extractAddrEmail(msg.from);
+  var primary = parseAddressInput(replyTargetText(msg));
+  if (fromMail && fromMail === selfEmail && !String(msg.reply_to || '').trim()) {
+    // 对自己发出的邮件点「回复全部」：收件人沿用原收件人，抄送沿用原抄送
+    (msg.to || []).forEach(function (item) { pushUnique(toOut, item); });
+    (msg.cc || []).forEach(function (item) { pushUnique(ccOut, item); });
+  } else {
+    primary.forEach(function (item) { pushUnique(toOut, item); });
+    (msg.to || []).forEach(function (item) { pushUnique(ccOut, item); });
+    (msg.cc || []).forEach(function (item) { pushUnique(ccOut, item); });
+    if (!toOut.length && ccOut.length) {
+      toOut.push(ccOut.shift());
+    }
+  }
+  if (!toOut.length && primary.length) {
+    toOut.push(primary[0]);
+  }
+  return { to: toOut.join(', '), cc: ccOut.join(', ') };
 }
 
 function onReaderClick(event) {
@@ -1146,13 +1275,16 @@ function onReaderClick(event) {
     });
     return;
   }
-  if (act === 'reply' || act === 'forward') {
-    var isReply = act === 'reply';
+  if (act === 'reply' || act === 'reply-all' || act === 'forward') {
     var subject = msg.subject || '';
-    if (isReply) {
+    if (act === 'reply' || act === 'reply-all') {
+      var targets = act === 'reply-all'
+        ? buildReplyAllTargets(msg)
+        : { to: replyTargetText(msg), cc: '' };
       openCompose({
         accountId: msg.account_id,
-        to: addrText(msg.from),
+        to: targets.to,
+        cc: targets.cc,
         subject: /^re:/i.test(subject) ? subject : 'Re: ' + subject,
         html: quoteHtml(msg, false),
         inReplyTo: msg.message_id || '',
@@ -1371,6 +1503,22 @@ function quoteHtml(msg, withHeader) {
 
 /* ===================================================================== 写信 */
 
+function signatureHtml(sig) {
+  var clean = String(sig || '').replace(/^\r?\n+|\r?\n+$/g, '');
+  if (!clean.trim()) return '';
+  return '<div class="fnmail-sig" data-fnmail-sig="1"><div><br></div><div>-- </div><div>' +
+    esc(clean).replace(/\r?\n/g, '<br>') + '</div></div>';
+}
+
+function stripSignatureFromHtml(editor) {
+  if (!editor) return '';
+  var clone = editor.cloneNode(true);
+  Array.prototype.forEach.call(clone.querySelectorAll('[data-fnmail-sig]'), function (node) {
+    if (node.parentNode) node.parentNode.removeChild(node);
+  });
+  return clone.innerHTML.trim();
+}
+
 function openCompose(opts) {
   opts = opts || {};
   var accounts = (state.boot && state.boot.accounts) || [];
@@ -1388,8 +1536,13 @@ function openCompose(opts) {
   };
   state.compose = compose;
 
-  var signature = (accounts.filter(function (a) { return a.id === accountId; })[0] || {}).signature || '';
-  var initialHtml = opts.html || '';
+  function accountSignature(accId) {
+    return (accounts.filter(function (a) { return a.id === Number(accId); })[0] || {}).signature || '';
+  }
+
+  var signature = accountSignature(accountId);
+  var initialHtml = opts.html || (opts.text ? esc(opts.text).replace(/\r?\n/g, '<br>') : '');
+  var checkDirtyFn = null;
 
   openModal(modalHeader('写邮件') +
     '<div class="modal-body compose-body">' +
@@ -1470,11 +1623,27 @@ function openCompose(opts) {
     '</div>', {
     wide: true,
     cls: 'compose',
+    beforeClose: function (proceed) {
+      if (checkDirtyFn && checkDirtyFn()) {
+        confirmBox('放弃编辑', '当前邮件有未保存的修改，确定要放弃并关闭写信窗口吗？', function () {
+          state.compose = null;
+          proceed();
+        });
+        return false;
+      }
+      state.compose = null;
+      return true;
+    },
     onMount: function (wrapper) {
       var editor = $('#cmpBody', wrapper);
+      var sigBlock = signatureHtml(signature);
       var body = initialHtml || '';
-      if (!body && signature) {
-        body = '<div><br></div><div>-- </div><div>' + esc(signature).replace(/\n/g, '<br>') + '</div>';
+      if (!opts.draftId) {
+        if (!body && sigBlock) {
+          body = '<div><br></div>' + sigBlock;
+        } else if (body && sigBlock) {
+          body = '<div><br></div>' + sigBlock + body;
+        }
       }
       editor.innerHTML = body;
 
@@ -1624,6 +1793,22 @@ function openCompose(opts) {
       });
       $('#cmpAccount', wrapper).addEventListener('change', function () {
         compose.accountId = Number(this.value);
+        var nextSig = signatureHtml(accountSignature(compose.accountId));
+        var existingSig = editor.querySelector('[data-fnmail-sig]');
+        if (existingSig) {
+          if (nextSig) existingSig.outerHTML = nextSig;
+          else existingSig.remove();
+        } else if (nextSig && !opts.draftId) {
+          var holder = document.createElement('div');
+          holder.innerHTML = nextSig;
+          var sigEl = holder.firstElementChild;
+          var firstQuote = editor.querySelector('blockquote');
+          if (firstQuote && firstQuote.parentNode === editor) {
+            editor.insertBefore(sigEl, firstQuote);
+          } else {
+            editor.appendChild(sigEl);
+          }
+        }
       });
       // 收件人 / 抄送 / 密送都支持输入即从通讯录联想，首次打开时预取一次联系人。
       ['#cmpTo', '#cmpCc', '#cmpBcc'].forEach(function (sel) {
@@ -1643,6 +1828,23 @@ function openCompose(opts) {
       }
       // 初始附件（来自继续编辑草稿或转发的本地引用附件）挂载后立即渲染标签
       renderAttachChips();
+
+      function snapshotCompose() {
+        return JSON.stringify({
+          to: ($('#cmpTo', wrapper) && $('#cmpTo', wrapper).value.trim()) || '',
+          cc: ($('#cmpCc', wrapper) && $('#cmpCc', wrapper).value.trim()) || '',
+          bcc: ($('#cmpBcc', wrapper) && $('#cmpBcc', wrapper).value.trim()) || '',
+          subject: ($('#cmpSubject', wrapper) && $('#cmpSubject', wrapper).value.trim()) || '',
+          body: stripSignatureFromHtml(editor),
+          attach: (compose.attachments || []).map(function (a) {
+            return (a.ref_message_id || '') + ':' + (a.part_index !== undefined ? a.part_index : '') + ':' + (a.filename || '') + ':' + (a.size || 0);
+          })
+        });
+      }
+      var initialSnapshot = snapshotCompose();
+      checkDirtyFn = function () {
+        return snapshotCompose() !== initialSnapshot;
+      };
     }
   });
 
@@ -2496,11 +2698,26 @@ function downloadCsv(rows, filename) {
 }
 
 function exportContacts() {
-  var rows = [CONTACT_CSV_HEADER];
-  (state.contacts || []).forEach(function (c) {
-    rows.push([c.name || '', c.email || '', c.phone || '', c.company || '', c.title || '', (c.groups || []).join('/'), (c.note || '').replace(/\n/g, ' ')]);
-  });
-  downloadCsv(rows, 'fnmail-contacts.csv');
+  api('/api/contacts').then(function (data) {
+    var list = (data && data.contacts) || [];
+    if (!list.length) {
+      toast('通讯录暂无可导出的联系人', 'err');
+      return;
+    }
+    var rows = [CONTACT_CSV_HEADER];
+    list.forEach(function (c) {
+      rows.push([
+        c.name || '',
+        c.email || '',
+        c.phone || '',
+        c.company || '',
+        c.title || '',
+        (c.groups || []).join('/'),
+        (c.note || '').replace(/\r?\n/g, ' ')
+      ]);
+    });
+    downloadCsv(rows, 'fnmail-contacts.csv');
+  }).catch(function (err) { toast(err.message, 'err'); });
 }
 
 function downloadContactTemplate() {
@@ -3087,6 +3304,8 @@ function promptNewFolder() {
     '</div><div class="modal-foot"><button class="btn primary" data-nf="ok">创建</button>' +
     '<div class="spacer"></div><button class="btn ghost" data-act="close-modal">取消</button></div>', {
     onMount: function (wrapper) {
+      var input = $('#nfName', wrapper);
+      if (input) input.focus();
       wrapper.addEventListener('click', function (event) {
         if (!event.target.closest('[data-nf="ok"]')) return;
         var name = $('#nfName').value.trim();
@@ -3096,6 +3315,74 @@ function promptNewFolder() {
           .catch(function (err) { toast(err.message, 'err'); });
       });
     }
+  });
+}
+
+function promptRenameFolder() {
+  var cur = currentFolderRow();
+  if (!cur || cur.kind !== 'custom') return;
+  openModal(modalHeader('重命名文件夹') + '<div class="modal-body">' +
+    '<div class="field"><label>文件夹新名称</label><input id="rfName" type="text" value="' + esc(cur.name || '') + '"></div>' +
+    '</div><div class="modal-foot"><button class="btn primary" data-rf="ok">保存</button>' +
+    '<div class="spacer"></div><button class="btn ghost" data-act="close-modal">取消</button></div>', {
+    onMount: function (wrapper) {
+      var input = $('#rfName', wrapper);
+      if (input) { input.focus(); input.select(); }
+      wrapper.addEventListener('click', function (event) {
+        if (!event.target.closest('[data-rf="ok"]')) return;
+        var name = $('#rfName', wrapper).value.trim();
+        if (!name) { toast('请输入文件夹名称', 'err'); return; }
+        api('/api/folders/' + cur.id, { method: 'PUT', body: { name: name } })
+          .then(function () {
+            closeModal();
+            toast('文件夹已重命名', 'ok');
+            reload().then(function () { if (state.view === 'mail') renderMail(); });
+          })
+          .catch(function (err) { toast(err.message, 'err'); });
+      });
+    }
+  });
+}
+
+function promptDeleteFolder() {
+  var cur = currentFolderRow();
+  if (!cur || cur.kind !== 'custom') return;
+  var count = Number(cur.total || (state.list && state.list.total) || 0);
+  var msg = count > 0
+    ? '文件夹「' + cur.name + '」内包含 ' + count + ' 封邮件，删除文件夹将同时彻底删除其中的本地邮件归档且不可恢复。确定继续吗？'
+    : '确定要删除自定义文件夹「' + cur.name + '」吗？';
+  confirmBox('删除文件夹', msg, function () {
+    api('/api/folders/' + cur.id, { method: 'DELETE' }).then(function () {
+      toast('文件夹已删除', 'ok');
+      if (state.current && state.current.folder_id === cur.id) {
+        detachBodyFrame();
+        $('#main').classList.remove('reading');
+        state.current = null;
+      }
+      state.selection = {};
+      state.target = { accountId: cur.account_id, folderId: null, kind: 'inbox' };
+      reload().then(function () { if (state.view === 'mail') renderMail(); });
+    }).catch(function (err) { toast(err.message, 'err'); });
+  });
+}
+
+function promptEmptyFolder() {
+  var cur = currentFolderRow();
+  if (!cur) return;
+  var count = Number(cur.total || (state.list && state.list.total) || 0);
+  if (!count) { toast('当前文件夹已经是空的', ''); return; }
+  confirmBox('清空' + cur.name, '确定要彻底清空「' + cur.name + '」中的全部 ' + count + ' 封邮件吗？本地 .eml 归档将永久移除且不可恢复。', function () {
+    api('/api/folders/' + cur.id + '/empty', { method: 'POST', body: {} }).then(function (data) {
+      toast('已清空 ' + (data.deleted || 0) + ' 封邮件', 'ok');
+      if (state.current && state.current.folder_id === cur.id) {
+        detachBodyFrame();
+        $('#main').classList.remove('reading');
+        state.current = null;
+      }
+      state.selection = {};
+      state.page = 1;
+      reload().then(function () { if (state.view === 'mail') loadMessages(); });
+    }).catch(function (err) { toast(err.message, 'err'); });
   });
 }
 
@@ -3134,10 +3421,11 @@ function bindEvents() {
     if (state.view === 'accounts') setTimeout(function () { reload().then(renderAccounts); }, 1200);
   });
   $('#modalRoot').addEventListener('click', function (event) {
-    if (event.target.closest('[data-act="close-modal"]')) closeModal();
+    if (event.target.closest('[data-act="close-modal"]')) requestCloseModal();
   });
   document.addEventListener('keydown', function (event) {
-    if (event.key === 'Escape' && !$('#modalRoot').classList.contains('hidden')) closeModal();
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && !$('#modalRoot').classList.contains('hidden')) requestCloseModal();
   });
 }
 

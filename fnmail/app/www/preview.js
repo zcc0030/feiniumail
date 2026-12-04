@@ -14,12 +14,13 @@
      未命中的格式不提供「在线预览」，仍可「下载」或「用 NAS 默认应用打开」。 */
   var GROUPS = {
     image: ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'avif', 'svg', 'ico'],
+    media: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'mp4', 'webm', 'ogv', 'mov'],
     pdf: ['pdf'],
     text: ['txt', 'log', 'md', 'markdown', 'json', 'xml', 'yml', 'yaml', 'ini',
       'js', 'mjs', 'cjs', 'css', 'html', 'htm', 'py', 'java', 'c', 'cc', 'cpp', 'h', 'hpp',
       'cs', 'go', 'rs', 'php', 'rb', 'swift', 'kt', 'sql', 'sh', 'bash', 'vue', 'ts',
       'tsx', 'jsx', 'diff', 'patch', 'tex', 'toml'],
-    doc: ['doc', 'dot'],
+    doc: ['doc', 'dot', 'rtf', 'odt'],
     docx: ['docx', 'docm', 'dotx', 'dotm'],
     sheet: ['xls', 'xlsx', 'xlsm', 'xlsb', 'xltx', 'xlt', 'xltm', 'ods', 'fods', 'csv', 'tsv'],
     ppt: ['ppt', 'pot'],
@@ -49,9 +50,6 @@
     return node;
   }
 
-  /* viewer 自带悬浮工具栏（缩放 / 查找 / 打印 / 主题）。关掉「下载」是因为
-     弹层底部已有下载按钮（走原始附件地址，文件名更可靠），关掉「导出 HTML」
-     是因为它面向开发者，关掉「主题」是因为本应用只有浅色一套配色。 */
   var TOOLBAR = {
     download: false,
     exportHtml: false,
@@ -61,6 +59,36 @@
     search: true
   };
 
+  var viewerLoaderPromise = null;
+
+  function ensureViewerLoaded() {
+    if (window.FnmailFileViewer && typeof window.FnmailFileViewer.mountViewer === 'function') {
+      return Promise.resolve(window.FnmailFileViewer);
+    }
+    if (viewerLoaderPromise) return viewerLoaderPromise;
+    viewerLoaderPromise = new Promise(function (resolve, reject) {
+      var ver = window.__FNMAIL_VERSION__ || '';
+      var script = document.createElement('script');
+      script.src = '/file-viewer/flyfish-viewer.iife.js' + (ver ? '?v=' + encodeURIComponent(ver) : '');
+      script.async = true;
+      script.onload = function () {
+        if (window.FnmailFileViewer && typeof window.FnmailFileViewer.mountViewer === 'function') {
+          resolve(window.FnmailFileViewer);
+        } else {
+          viewerLoaderPromise = null;
+          reject(new Error('预览组件初始化失败'));
+        }
+      };
+      script.onerror = function () {
+        viewerLoaderPromise = null;
+        script.remove();
+        reject(new Error('预览组件下载失败，请检查网络连接后重试'));
+      };
+      document.head.appendChild(script);
+    });
+    return viewerLoaderPromise;
+  }
+
   function openPreview(info) {
     var name = info.name || '附件';
     if (!canPreview(name)) {
@@ -68,8 +96,8 @@
       return;
     }
 
-    var api = window.FnmailFileViewer;
     var viewer = null;
+    var closed = false;
     var wrapper = openModal(
       modalHeader('预览：' + name) +
       '<div class="preview-stage"></div>' +
@@ -80,6 +108,7 @@
         wide: true,
         cls: 'preview',
         onClose: function () {
+          closed = true;
           if (!viewer) return;
           try { viewer.destroy(); } catch (e) { /* 忽略 */ }
           viewer = null;
@@ -88,26 +117,37 @@
     );
 
     var stage = wrapper.querySelector('.preview-stage');
-    if (!api || typeof api.mountViewer !== 'function') {
-      stage.appendChild(el('div', 'preview-status err',
-        '预览组件没有加载成功，请刷新页面后重试，或下载后用本地软件查看。'));
-      return;
+    var loadingNode = null;
+    if (!window.FnmailFileViewer) {
+      loadingNode = el('div', 'preview-status', '正在按需加载预览引擎，首次打开可能需要几秒钟…');
+      stage.appendChild(loadingNode);
     }
 
-    try {
-      viewer = api.mountViewer(stage, {
-        url: info.url,
-        filename: name,
-        options: Object.assign({
-          theme: 'light',
-          toolbar: TOOLBAR
-        }, api.assetOptions)
-      });
-    } catch (err) {
+    ensureViewerLoaded().then(function (api) {
+      if (closed) return;
+      if (loadingNode && loadingNode.parentNode) loadingNode.remove();
+      try {
+        viewer = api.mountViewer(stage, {
+          url: info.url,
+          filename: name,
+          options: Object.assign({
+            theme: 'light',
+            toolbar: TOOLBAR
+          }, api.assetOptions)
+        });
+      } catch (err) {
+        stage.innerHTML = '';
+        stage.appendChild(el('div', 'preview-status err',
+          '预览失败：' + ((err && err.message) || err) +
+          '。可以改用「用 NAS 默认应用打开」或下载后用本地软件查看。'));
+      }
+    }).catch(function (err) {
+      if (closed) return;
+      stage.innerHTML = '';
       stage.appendChild(el('div', 'preview-status err',
-        '预览失败：' + ((err && err.message) || err) +
-        '。可以改用「用 NAS 默认应用打开」或下载后用本地软件查看。'));
-    }
+        ((err && err.message) || '预览组件没有加载成功') +
+        '，请刷新页面后重试，或直接下载文件查看。'));
+    });
   }
 
   window.FnmailPreview = {

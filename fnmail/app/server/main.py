@@ -8,6 +8,7 @@ import argparse
 import base64
 import collections
 import glob
+import gzip
 import json
 import mimetypes
 import os
@@ -332,6 +333,91 @@ MIME_OVERRIDES = {
 # 内嵌的前端库（www/vendor）体积较大，允许浏览器缓存；前端加载时带 ?v=<版本号>，
 # 升级后 URL 随之改变，缓存会自然失效。
 VENDOR_MAX_AGE = 604800
+
+_GZIP_CACHE = collections.OrderedDict()
+_GZIP_CACHE_LOCK = threading.Lock()
+_GZIP_CACHE_LIMIT = 16
+_GZIP_STATIC_MAX_SIZE = 20 * 1024 * 1024
+_STREAM_CHUNK = 64 * 1024
+
+
+def guess_static_mime(path):
+    ext = os.path.splitext(path)[1].lower()
+    ctype = MIME_OVERRIDES.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
+    if (ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml")) and "charset=" not in ctype:
+        ctype += "; charset=utf-8"
+    return ctype
+
+
+def is_compressible_mime(content_type):
+    base = (content_type or "").split(";", 1)[0].strip().lower()
+    return base.startswith("text/") or base in (
+        "application/javascript",
+        "application/x-javascript",
+        "application/json",
+        "image/svg+xml",
+        "application/xml",
+    )
+
+
+def get_cached_gzip(target, st):
+    key = (target, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+    with _GZIP_CACHE_LOCK:
+        cached = _GZIP_CACHE.get(key)
+        if cached is not None:
+            _GZIP_CACHE.move_to_end(key)
+            return cached
+    with open(target, "rb") as fh:
+        raw = fh.read()
+    compressed = gzip.compress(raw, compresslevel=6)
+    with _GZIP_CACHE_LOCK:
+        stale_keys = [k for k in _GZIP_CACHE if k[0] == target]
+        for k in stale_keys:
+            _GZIP_CACHE.pop(k, None)
+        _GZIP_CACHE[key] = compressed
+        while len(_GZIP_CACHE) > _GZIP_CACHE_LIMIT:
+            _GZIP_CACHE.popitem(last=False)
+    return compressed
+
+
+def parse_byte_range(range_header, total_size):
+    """解析单段 HTTP Range: bytes=start-end。
+    返回 None（无 Range 或忽略多段）、'unsatisfiable'（越界需返回 416）或 (start, end) 闭区间。
+    """
+    if not range_header:
+        return None
+    header = range_header.strip()
+    if not header.lower().startswith("bytes="):
+        return None
+    spec = header[6:].strip()
+    if not spec or "," in spec:
+        return None
+    start_str, sep, end_str = spec.partition("-")
+    if not sep:
+        return None
+    try:
+        if start_str == "":
+            if not end_str:
+                return "unsatisfiable"
+            suffix = int(end_str)
+            if suffix <= 0 or total_size <= 0:
+                return "unsatisfiable"
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+            return (start, end)
+        start = int(start_str)
+        if total_size <= 0 or start < 0 or start >= total_size:
+            return "unsatisfiable"
+        if end_str == "":
+            end = total_size - 1
+        else:
+            raw_end = int(end_str)
+            if raw_end < start:
+                return "unsatisfiable"
+            end = min(raw_end, total_size - 1)
+        return (start, end)
+    except ValueError:
+        return None
 
 
 def content_disposition(filename, inline=False):
@@ -1038,6 +1124,7 @@ def api_message_raw(ctx, req, params):
             "Content-Disposition": content_disposition(name, inline=False),
             "Content-Security-Policy": PART_SANDBOX_CSP,
         },
+        allow_range=True,
     )
 
 
@@ -1068,7 +1155,7 @@ def api_message_part(ctx, req, params):
         "Content-Disposition": content_disposition(part["filename"], inline=inline),
         "Content-Security-Policy": PART_SANDBOX_CSP,
     }
-    req.handler.send_bytes(part["data"], out_ctype, extra_headers=headers)
+    req.handler.send_bytes(part["data"], out_ctype, extra_headers=headers, allow_range=True)
 
 
 @route("POST", r"/api/messages/(?P<message_id>\d+)/parts/(?P<index>\d+)/export")
@@ -1366,12 +1453,26 @@ class Handler(BaseHTTPRequestHandler):
     def clear_cookie(self):
         self._cookie = "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" % COOKIE_NAME
 
-    def send_bytes(self, data, content_type, status=200, extra_headers=None, cache_control="no-store"):
-        if isinstance(data, str):
-            data = data.encode("utf-8")
-        self.send_response(status)
+    def _accepts_gzip(self):
+        enc = (self.headers.get("Accept-Encoding") or "").lower()
+        if "gzip" not in enc:
+            return False
+        for item in enc.split(","):
+            parts = [p.strip() for p in item.split(";")]
+            if parts[0] == "gzip":
+                for param in parts[1:]:
+                    if param.startswith("q="):
+                        try:
+                            if float(param[2:]) <= 0:
+                                return False
+                        except ValueError:
+                            pass
+                return True
+        return False
+
+    def _write_common_headers(self, content_type, content_length, cache_control="no-store", extra_headers=None):
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(content_length))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", cache_control)
@@ -1381,6 +1482,50 @@ class Handler(BaseHTTPRequestHandler):
             self._cookie = None
         for name, value in (extra_headers or {}).items():
             self.send_header(name, value)
+
+    def send_bytes(self, data, content_type, status=200, extra_headers=None, cache_control="no-store", allow_range=False):
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        headers = dict(extra_headers or {})
+        total_size = len(data)
+
+        if allow_range and status == 200:
+            range_Header = self.headers.get("Range")
+            parsed_range = parse_byte_range(range_Header, total_size)
+            if parsed_range == "unsatisfiable":
+                headers["Content-Range"] = "bytes */%d" % total_size
+                headers["Accept-Ranges"] = "bytes"
+                self.send_response(416)
+                self._write_common_headers(content_type, 0, cache_control=cache_control, extra_headers=headers)
+                self.end_headers()
+                return
+            if isinstance(parsed_range, tuple):
+                start, end = parsed_range
+                chunk = data[start : end + 1]
+                headers["Content-Range"] = "bytes %d-%d/%d" % (start, end, total_size)
+                headers["Accept-Ranges"] = "bytes"
+                self.send_response(206)
+                self._write_common_headers(content_type, len(chunk), cache_control=cache_control, extra_headers=headers)
+                self.end_headers()
+                if self.command != "HEAD":
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                return
+
+        compressible = status == 200 and is_compressible_mime(content_type) and "Content-Encoding" not in headers
+        if compressible and "Vary" not in headers:
+            headers["Vary"] = "Accept-Encoding"
+        use_gzip = compressible and total_size >= 1024 and self._accepts_gzip()
+        if use_gzip:
+            data = gzip.compress(data, compresslevel=6)
+            headers["Content-Encoding"] = "gzip"
+        elif allow_range and status == 200:
+            headers["Accept-Ranges"] = "bytes"
+
+        self.send_response(status)
+        self._write_common_headers(content_type, len(data), cache_control=cache_control, extra_headers=headers)
         self.end_headers()
         if self.command != "HEAD":
             try:
@@ -1494,6 +1639,23 @@ class Handler(BaseHTTPRequestHandler):
                 return target
         return None
 
+    def _stream_file_slice(self, target, start, length):
+        remaining = int(length)
+        if remaining <= 0:
+            return
+        with open(target, "rb") as fh:
+            if start > 0:
+                fh.seek(start)
+            while remaining > 0:
+                chunk = fh.read(min(_STREAM_CHUNK, remaining))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+                remaining -= len(chunk)
+
     def _handle_static(self, method, path):
         ctx = self.ctx
         if method != "GET":
@@ -1511,27 +1673,98 @@ class Handler(BaseHTTPRequestHandler):
         if target is None:
             self._send_error(u"页面不存在：%s" % path, 404)
             return
-        ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
-            ctype += "; charset=utf-8"
+
+        ctype = guess_static_mime(target)
+        # 内嵌预览引擎与它依赖的运行时资源（pdf worker / cmaps / 字体、各 Office worker
+        # 等）合计十几 MB，且只在版本发布时变化，让浏览器缓存一周，免得每次点开附件都重新
+        # 下载一遍。页面本身和其他资源仍然禁止缓存。
+        cache_control = (
+            "public, max-age=%d" % VENDOR_MAX_AGE
+            if rel.startswith("vendor/") or rel.startswith("file-viewer/")
+            else "no-store"
+        )
+
+        if os.path.basename(target) == "index.html":
+            try:
+                with open(target, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                self._send_error(u"读取资源失败", 500)
+                return
+            # 页面里的 __FNMAIL_VERSION__ 换成当前版本号，用于给静态资源与预览引擎 URL 带上版本。
+            data = data.replace(b"__FNMAIL_VERSION__", ctx.version.encode("utf-8"))
+            self.send_bytes(data, ctype, cache_control="no-store")
+            return
+
         try:
-            with open(target, "rb") as fh:
-                data = fh.read()
+            st = os.stat(target)
         except OSError:
             self._send_error(u"读取资源失败", 500)
             return
-        if os.path.basename(target) == "index.html":
-            # 页面里的 __FNMAIL_VERSION__ 换成当前版本号，用于给预览引擎的 URL 带上版本。
-            data = data.replace(b"__FNMAIL_VERSION__", APP_VERSION.encode("utf-8"))
-        # 内嵌预览引擎与它依赖的运行时资源（pdf worker / cmaps / 字体、各 Office worker
-        # 等）合计十几 MB，且只在版本发布时变化，让浏览器缓存一周，免得每次点开附件都重新
-        # 下载一遍。引擎本体和各类 worker 的地址上都带了版本号，升级后 URL 会变，因此不会
-        # 被旧缓存挡住；cmaps 与字体这类目录地址由引擎自行拼文件名、加不了版本号，但内容
-        # 基本不变，按路径缓存即可。页面本身和其他资源仍然禁止缓存。
-        cache_control = ("public, max-age=604800"
-                         if rel.startswith("vendor/") or rel.startswith("file-viewer/")
-                         else "no-store")
-        self.send_bytes(data, ctype, cache_control=cache_control)
+        total_size = int(st.st_size)
+
+        parsed_range = parse_byte_range(self.headers.get("Range"), total_size)
+        if parsed_range == "unsatisfiable":
+            self.send_response(416)
+            self._write_common_headers(
+                ctype,
+                0,
+                cache_control=cache_control,
+                extra_headers={"Content-Range": "bytes */%d" % total_size, "Accept-Ranges": "bytes"},
+            )
+            self.end_headers()
+            return
+        if isinstance(parsed_range, tuple):
+            start, end = parsed_range
+            part_len = end - start + 1
+            self.send_response(206)
+            self._write_common_headers(
+                ctype,
+                part_len,
+                cache_control=cache_control,
+                extra_headers={
+                    "Content-Range": "bytes %d-%d/%d" % (start, end, total_size),
+                    "Accept-Ranges": "bytes",
+                },
+            )
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self._stream_file_slice(target, start, part_len)
+                except OSError:
+                    pass
+            return
+
+        compressible = is_compressible_mime(ctype)
+        extra_headers = {}
+        if compressible:
+            extra_headers["Vary"] = "Accept-Encoding"
+        if compressible and 1024 <= total_size <= _GZIP_STATIC_MAX_SIZE and self._accepts_gzip():
+            try:
+                compressed = get_cached_gzip(target, st)
+            except OSError:
+                self._send_error(u"读取资源失败", 500)
+                return
+            extra_headers["Content-Encoding"] = "gzip"
+            self.send_response(200)
+            self._write_common_headers(ctype, len(compressed), cache_control=cache_control, extra_headers=extra_headers)
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self.wfile.write(compressed)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
+
+        extra_headers["Accept-Ranges"] = "bytes"
+        self.send_response(200)
+        self._write_common_headers(ctype, total_size, cache_control=cache_control, extra_headers=extra_headers)
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self._stream_file_slice(target, 0, total_size)
+            except OSError:
+                pass
 
 
 class Server(ThreadingHTTPServer):

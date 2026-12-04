@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>肥牛邮箱</title>
 <link rel="icon" href="/images/icon_64.png">
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/style.css?v=__FNMAIL_VERSION__">
 </head>
 <body>
 
@@ -71,12 +71,10 @@
 <div id="notifyRoot" class="notify-root"></div>
 <div id="toastRoot" class="toast-root"></div>
 
-<!-- 附件在线预览引擎：Flyfish File Viewer（内含 PDF / Word / Excel / PPT / 图片 / 文本等渲染器，
-     以 IIFE 形式提供 window.FnmailFileViewer，供 preview.js 调用）。
-     地址里的版本号占位符由服务端替换为当前版本号：引擎文件体积大、要长期缓存，
-     但文件名固定不变，升级后浏览器会继续用缓存里的旧脚本，必须靠版本号换 URL 才能刷新。 -->
-<script src="/file-viewer/flyfish-viewer.iife.js?v=__FNMAIL_VERSION__"></script>
-<script src="/preview.js"></script>
-<script src="/app.js"></script>
+<!-- 预览引擎体积较大（约 8.6 MB），不在首屏加载以保证登录页与主界面秒开；
+     在用户首次点击附件「在线预览」时由 preview.js 按需动态加载并长期缓存。 -->
+<script>window.__FNMAIL_VERSION__ = '__FNMAIL_VERSION__';</script>
+<script src="/preview.js?v=__FNMAIL_VERSION__"></script>
+<script src="/app.js?v=__FNMAIL_VERSION__"></script>
 </body>
 </html>
