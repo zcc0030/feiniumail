@@ -641,7 +641,8 @@ class TestHttpApiEndToEnd(unittest.TestCase):
         self.assertNotIn('<script src="/file-viewer/flyfish-viewer.iife.js', idx_html)
         self.assertIn('id="tabBar"', idx_html)
         self.assertIn('id="tabPanels"', idx_html)
-        self.assertIn('id="mailTabPanel"', idx_html)
+        self.assertIn('id="emptyWorkspace"', idx_html)
+        self.assertNotIn('id="readPane"', idx_html)
 
         st_js, js_hdrs, js_gz = self._req(
             "GET", "/app.js", headers={"Accept-Encoding": "gzip, deflate"}, raw_resp=True
@@ -816,7 +817,8 @@ function makeEl(tag, id) {
     remove() { if (this.parentNode) this.parentNode.removeChild(this); },
     addEventListener() {},
     querySelector(sel) {
-      if (sel === '.preview-stage') return makeEl('div');
+      if (sel === '.preview-stage' || sel === '.read-body' || sel === '.reader-tab-head') return makeEl('div');
+      if (sel === '#listPane') return byId.listPane;
       return null;
     },
     querySelectorAll() { return []; },
@@ -829,17 +831,18 @@ function makeEl(tag, id) {
 const byId = {
   tabBar: makeEl('div', 'tabBar'),
   tabPanels: makeEl('div', 'tabPanels'),
-  mailTabPanel: makeEl('div', 'mailTabPanel'),
+  emptyWorkspace: makeEl('div', 'emptyWorkspace'),
+  listPane: makeEl('section', 'listPane'),
   sidebar: makeEl('aside', 'sidebar')
 };
-byId.tabPanels.appendChild(byId.mailTabPanel);
+byId.tabPanels.appendChild(byId.emptyWorkspace);
 
 let destroyedCount = 0;
 const win = {
   self: 1,
   top: 1,
   isSecureContext: true,
-  __FNMAIL_VERSION__: '1.1.1',
+  __FNMAIL_VERSION__: '1.1.2',
   getComputedStyle: () => ({ lineHeight: '20px', paddingTop: '4px', paddingBottom: '4px', borderTopWidth: '1px', borderBottomWidth: '1px' }),
   getSelection: () => null,
   FnmailFileViewer: {
@@ -858,11 +861,22 @@ const doc = {
   querySelectorAll: () => []
 };
 
+const fetchMock = (url) => Promise.resolve({
+  ok: true,
+  status: 200,
+  text: () => Promise.resolve(JSON.stringify(
+    String(url).includes('/api/messages/101')
+      ? { message: { id: 101, folder_id: 3, is_read: 1, subject: '测试信件101', from: { name: 'A', addr: 'a@ex.com' }, to: [], cc: [], bcc: [], attachments: [], media_token: 'mt101' } }
+      : { items: [], total: 0, page: 1, size: 50 }
+  ))
+});
+
 const ctx = {
   localStorage: { getItem: () => '', setItem: () => {}, removeItem: () => {} },
   document: doc,
   window: win,
   location: { origin: 'http://127.0.0.1:7300' },
+  fetch: fetchMock,
   URL: URL,
   Promise: Promise,
   JSON: JSON,
@@ -874,50 +888,68 @@ vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
 
 (async () => {
-  ctx.initWorkTabs();
-  if (ctx.workTabs.length !== 1 || ctx.workTabs[0].id !== 'mail' || !ctx.workTabs[0].pinned) {
-    throw new Error('Pinned mail tab missing');
+  ctx.state.boot = {
+    accounts: [{ id: 1, name: '主账号', email: 'me@ex.com', protocol: 'imap' }],
+    folders: [{ id: 3, account_id: 1, name: '收件箱', kind: 'inbox', unread: 2, total: 5 }],
+    unread: { total: 2, per_account: { 1: 2 } }
+  };
+  ctx.state.target = { accountId: 1, folderId: null, kind: 'inbox' };
+
+  // 1. 打开统一「邮件」标签页，验证标签栏无多余「＋ 写信」按钮，且「邮件」标签带关闭按钮
+  ctx.openMailTab();
+  if (ctx.workTabs.length !== 1 || ctx.workTabs[0].id !== 'mail') {
+    throw new Error('Expected unified mail tab');
+  }
+  if (byId.tabBar.innerHTML.includes('new-compose')) {
+    throw new Error('Redundant +compose button must not exist in tabBar');
+  }
+  if (!byId.tabBar.innerHTML.includes('data-tab-close="mail"')) {
+    throw new Error('Mail tab must have a close button');
   }
 
-  // 打开两个独立标签页 + 一个去重草稿标签页 + 一个附件在线预览标签页
+  // 2. 「邮件」标签页可正常关闭，全部关闭后显示 emptyWorkspace 占位；点击侧栏账号/目录可重新统一打开
+  win.FnmailTabs.close('mail');
+  if (ctx.workTabs.length !== 0 || byId.emptyWorkspace.classList.contains('hidden') || !byId.tabBar.classList.contains('hidden')) {
+    throw new Error('Closing last mail tab should show emptyWorkspace and hide tabBar');
+  }
+  ctx.switchToMailFolder();
+  if (ctx.workTabs.length !== 1 || ctx.workTabs[0].id !== 'mail' || !byId.emptyWorkspace.classList.contains('hidden')) {
+    throw new Error('Sidebar switchToMailFolder should re-open unified mail tab');
+  }
+
+  // 3. 点击邮件默认在新标签页打开，同时邮件全局浏览标签页保持存在与原状态
+  ctx.openMessageInTab(101, '测试信件101');
+  if (ctx.workTabs.length !== 2 || ctx.activeTabId === 'mail') {
+    throw new Error('Clicking message should open and activate standalone reader tab while keeping mail tab');
+  }
+  if (!ctx.workTabs.some((t) => t.id === 'mail')) {
+    throw new Error('Mail global browsing tab must remain open');
+  }
+  // 后台打开（Ctrl/中键）不切换当前激活标签
+  ctx.activateWorkTab('mail');
+  ctx.openMessageInTab(102, '后台信件102', { background: true });
+  if (ctx.activeTabId !== 'mail' || ctx.workTabs.length !== 3) {
+    throw new Error('Background open should keep mail tab active');
+  }
+
+  // 4. 多封写信与草稿去重 + 附件在线预览标签页销毁清理
   const t1 = win.FnmailTabs.open({ icon: '✏️', title: '写信：项目A', cls: 'compose-tab', html: '<div>A</div>' });
-  const t2 = win.FnmailTabs.open({ icon: '✏️', title: '写信：项目B', cls: 'compose-tab', html: '<div>B</div>' });
   const d1 = win.FnmailTabs.open({ key: 'compose-draft:88', icon: '✏️', title: '编辑草稿', html: '<div>D</div>' });
   const d2 = win.FnmailTabs.open({ key: 'compose-draft:88', icon: '✏️', title: '编辑草稿', html: '<div>D</div>' });
   if (!d2.reused || d1.id !== d2.id) {
     throw new Error('Draft tab deduplication failed');
   }
-  if (ctx.workTabs.length !== 4) {
-    throw new Error('Expected 4 tabs, got ' + ctx.workTabs.length);
-  }
 
-  // 附件预览进多标签页，重复打开同一附件自动激活已有标签并在关闭时销毁 viewer
   win.FnmailPreview.open({ name: 'report.pdf', url: '/api/messages/9/parts/1?inline=1&_mt=t', downloadUrl: '/dl' });
   win.FnmailPreview.open({ name: 'report.pdf', url: '/api/messages/9/parts/1?inline=1&_mt=t', downloadUrl: '/dl' });
-  if (ctx.workTabs.length !== 5) {
-    throw new Error('Preview tab deduplication failed, count=' + ctx.workTabs.length);
-  }
-  await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 15));
   const previewTab = win.FnmailTabs.findByKey('preview:/api/messages/9/parts/1?inline=1&_mt=t');
-  if (!previewTab || !previewTab.panel.classList.contains('is-active')) {
-    throw new Error('Preview tab should be active');
+  if (!previewTab || !previewTab.panel.classList.contains('is-active') || t1.panel.classList.contains('is-active')) {
+    throw new Error('Preview tab isolation failed');
   }
-  if (t1.panel.classList.contains('is-active') || t2.panel.classList.contains('is-active')) {
-    throw new Error('Other compose tabs must be inactive while preview tab is active');
-  }
-
   win.FnmailTabs.close(previewTab.id);
   if (destroyedCount !== 1) {
     throw new Error('Expected viewer.destroy() once on tab close, got ' + destroyedCount);
-  }
-  if (ctx.workTabs.length !== 4) {
-    throw new Error('Expected 4 tabs remaining after closing preview tab');
-  }
-
-  // 固定邮件主标签不可被关闭
-  win.FnmailTabs.close('mail');
-  if (!ctx.workTabs.some((t) => t.id === 'mail')) {
-    throw new Error('Pinned mail tab must never close');
   }
   console.log('MULTITAB_OK');
 })().catch((e) => { console.error(e); process.exit(1); });

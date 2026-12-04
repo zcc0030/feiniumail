@@ -254,28 +254,11 @@ function modalHeader(title, extra) {
 /* ===================================================================== 多标签工作区 */
 
 var workTabs = [];
-var activeTabId = 'mail';
+var activeTabId = '';
 var tabSeq = 0;
 
 function initWorkTabs() {
-  var mailPanel = $('#mailTabPanel');
-  if (!workTabs.length) {
-    workTabs.push({
-      id: 'mail',
-      key: 'view:mail',
-      viewName: 'mail',
-      icon: '📬',
-      title: '邮件',
-      pinned: true,
-      dirty: false,
-      panel: mailPanel,
-      options: {}
-    });
-  } else if (mailPanel) {
-    workTabs[0].panel = mailPanel;
-  }
-  activeTabId = 'mail';
-  renderTabBar();
+  resetAllWorkTabs();
 }
 
 function getWorkTab(id) {
@@ -295,33 +278,40 @@ function findWorkTabByKey(key) {
 
 function renderTabBar() {
   var bar = $('#tabBar');
+  var emptyEl = $('#emptyWorkspace');
+  if (!workTabs.length) {
+    if (bar) {
+      bar.innerHTML = '';
+      bar.classList.add('hidden');
+    }
+    if (emptyEl) emptyEl.classList.remove('hidden');
+    return;
+  }
+  if (bar) bar.classList.remove('hidden');
+  if (emptyEl) emptyEl.classList.add('hidden');
   if (!bar) return;
-  if (!workTabs.length) initWorkTabs();
+
   var unreadTotal = (state.boot && state.boot.unread && state.boot.unread.total) || 0;
-  var closableCount = workTabs.filter(function (t) { return !t.pinned; }).length;
   var stripHtml = workTabs.map(function (tab) {
     var active = tab.id === activeTabId ? ' is-active' : '';
     var badge = (tab.id === 'mail' && unreadTotal > 0)
       ? '<span class="tab-badge">' + unreadTotal + '</span>'
       : '';
-    var dirty = (!tab.pinned && tab.dirty)
+    var dirty = tab.dirty
       ? '<span class="tab-dirty" title="有未保存的内容"></span>'
       : '';
-    var closeBtn = tab.pinned
-      ? ''
-      : '<button type="button" class="tab-close" data-tab-close="' + esc(tab.id) + '" title="关闭标签页">×</button>';
-    return '<div class="work-tab' + active + '" role="tab" data-tab-id="' + esc(tab.id) + '"' +
-      (tab.pinned ? ' data-tab-pinned="1"' : '') + ' title="' + esc(tab.title) + '">' +
+    var tooltip = tab.tooltip || tab.title || '未命名';
+    var closeBtn = '<button type="button" class="tab-close" data-tab-close="' + esc(tab.id) + '" title="关闭标签页">×</button>';
+    return '<div class="work-tab' + active + '" role="tab" data-tab-id="' + esc(tab.id) + '" title="' + esc(tooltip) + '">' +
       '<span class="tab-ico">' + (tab.icon || '📄') + '</span>' +
       '<span class="tab-title">' + esc(tab.title || '未命名') + '</span>' +
       dirty + badge + closeBtn +
       '</div>';
   }).join('');
 
-  var actionsHtml = '<div class="tab-actions">' +
-    '<button type="button" class="tab-act-btn" data-tab-act="new-compose" title="新建写信标签页">＋ 写信</button>' +
-    (closableCount >= 2 ? '<button type="button" class="tab-act-btn" data-tab-act="close-others" title="关闭其余已打开的标签页">关闭其他</button>' : '') +
-    '</div>';
+  var actionsHtml = workTabs.length >= 2
+    ? '<div class="tab-actions"><button type="button" class="tab-act-btn" data-tab-act="close-others" title="关闭其余已打开的标签页">关闭其他</button></div>'
+    : '';
 
   bar.innerHTML = '<div class="tab-strip">' + stripHtml + '</div>' + actionsHtml;
   var activeNode = bar.querySelector('.work-tab.is-active');
@@ -333,7 +323,7 @@ function renderTabBar() {
 function syncViewButtonsAndSidebar() {
   var current = getWorkTab(activeTabId);
   var v = (current && current.viewName) || '';
-  state.view = v || 'tab';
+  state.view = v || (workTabs.length ? 'tab' : '');
   $$('.view-btn').forEach(function (btn) {
     btn.classList.toggle('is-active', !!v && btn.dataset.view === v);
   });
@@ -356,11 +346,11 @@ function activateWorkTab(id) {
 
 function openWorkTab(options) {
   options = options || {};
-  if (!workTabs.length) initWorkTabs();
   if (options.key) {
     var existing = findWorkTabByKey(options.key);
     if (existing) {
-      activateWorkTab(existing.id);
+      if (!options.background) activateWorkTab(existing.id);
+      else renderTabBar();
       return { id: existing.id, panel: existing.panel, reused: true };
     }
   }
@@ -384,13 +374,18 @@ function openWorkTab(options) {
     viewName: options.viewName || '',
     icon: options.icon || '📄',
     title: options.title || '新标签页',
-    pinned: false,
+    tooltip: options.tooltip || '',
+    folderId: options.folderId || null,
     dirty: false,
     panel: panel,
     options: options
   };
   workTabs.push(entry);
-  activateWorkTab(id);
+  if (options.background && activeTabId && getWorkTab(activeTabId)) {
+    renderTabBar();
+  } else {
+    activateWorkTab(id);
+  }
   if (typeof options.onMount === 'function') {
     options.onMount(panel, id);
   }
@@ -399,7 +394,7 @@ function openWorkTab(options) {
 
 function requestCloseWorkTab(id) {
   var tab = getWorkTab(id);
-  if (!tab || tab.pinned) return;
+  if (!tab) return;
   if (tab.options && typeof tab.options.beforeClose === 'function') {
     var allow = tab.options.beforeClose(function () { closeWorkTab(id); });
     if (allow === false) return;
@@ -412,7 +407,7 @@ function closeWorkTab(id) {
   for (var i = 0; i < workTabs.length; i++) {
     if (workTabs[i].id === id) { idx = i; break; }
   }
-  if (idx < 0 || workTabs[idx].pinned) return;
+  if (idx < 0) return;
   var removed = workTabs.splice(idx, 1)[0];
   if (removed.panel && removed.panel.parentNode) {
     removed.panel.parentNode.removeChild(removed.panel);
@@ -421,16 +416,21 @@ function closeWorkTab(id) {
     try { removed.options.onClose(); } catch (e) { }
   }
   if (activeTabId === id) {
-    var nextIdx = Math.min(idx, workTabs.length - 1);
-    var nextId = (workTabs[nextIdx] && workTabs[nextIdx].id) || 'mail';
-    activateWorkTab(nextId);
+    if (workTabs.length) {
+      var nextIdx = Math.min(idx, workTabs.length - 1);
+      activateWorkTab(workTabs[nextIdx].id);
+    } else {
+      activeTabId = '';
+      syncViewButtonsAndSidebar();
+      renderTabBar();
+    }
   } else {
     renderTabBar();
   }
 }
 
 function closeAllClosableTabs(keepId) {
-  var targets = workTabs.filter(function (t) { return !t.pinned && t.id !== keepId; });
+  var targets = workTabs.filter(function (t) { return t.id !== keepId; });
   function step(index) {
     if (index >= targets.length) return;
     var tab = getWorkTab(targets[index].id);
@@ -451,17 +451,23 @@ function closeAllClosableTabs(keepId) {
 
 function resetAllWorkTabs() {
   for (var i = workTabs.length - 1; i >= 0; i--) {
-    if (!workTabs[i].pinned) {
-      var tab = workTabs.splice(i, 1)[0];
-      if (tab.panel && tab.panel.parentNode) tab.panel.parentNode.removeChild(tab.panel);
-      if (tab.options && typeof tab.options.onClose === 'function') {
-        try { tab.options.onClose(); } catch (e) { }
-      }
+    var tab = workTabs.splice(i, 1)[0];
+    if (tab.panel && tab.panel.parentNode) tab.panel.parentNode.removeChild(tab.panel);
+    if (tab.options && typeof tab.options.onClose === 'function') {
+      try { tab.options.onClose(); } catch (e) { }
     }
   }
-  activeTabId = 'mail';
-  if (workTabs[0] && workTabs[0].panel) workTabs[0].panel.classList.add('is-active');
+  activeTabId = '';
+  syncViewButtonsAndSidebar();
   renderTabBar();
+}
+
+function closeReaderTabsByFolder(folderId) {
+  if (!folderId) return;
+  var ids = workTabs.filter(function (t) {
+    return t.key && t.key.indexOf('mail-read:') === 0 && t.folderId === folderId;
+  }).map(function (t) { return t.id; });
+  ids.forEach(closeWorkTab);
 }
 
 function setWorkTabTitle(id, title) {
@@ -472,7 +478,7 @@ function setWorkTabTitle(id, title) {
   if (!bar) return;
   var node = bar.querySelector('[data-tab-id="' + id + '"]');
   if (node) {
-    node.title = tab.title;
+    node.title = tab.tooltip || tab.title;
     var label = node.querySelector('.tab-title');
     if (label) label.textContent = tab.title;
   }
@@ -544,18 +550,16 @@ function submitSplash(event) {
 }
 
 function enterApp() {
-  initWorkTabs();
+  resetAllWorkTabs();
   return reload().then(function () {
     $('#splash').classList.add('hidden');
     $('#shell').classList.remove('hidden');
     if (state.boot.accounts.length) {
       var first = state.boot.accounts[0];
       state.target = { accountId: first.id, kind: 'inbox', folderId: null };
-      renderMail();
-      activateWorkTab('mail');
+      openMailTab();
     } else {
       state.target = { accountId: null, kind: 'inbox', folderId: null };
-      renderMail();
       setView('accounts');
       toast('还没有邮箱账号，请先添加一个账号', '');
     }
@@ -641,11 +645,7 @@ function doLogout() {
     state.mailLatestId = null;
     document.title = '肥牛邮箱';
     state.list = null;
-    state.current = null;
     state.selection = {};
-    state.allowImages = false;
-    detachBodyFrame();
-    $('#main').classList.remove('reading');
     closeAllModals();
     resetAllWorkTabs();
     clearMailNotices();
@@ -730,11 +730,7 @@ function pollSync() {
 
 function setView(view) {
   closeSidebar();
-  if (view === 'mail') {
-    activateWorkTab('mail');
-    if (!$('#listBody')) renderMail();
-    return;
-  }
+  if (view === 'mail') { openMailTab({ reloadList: false }); return; }
   if (view === 'contacts') { openContactsTab(); return; }
   if (view === 'accounts') { openAccountsTab(); return; }
   if (view === 'logs') { openLogsTab(); return; }
@@ -779,7 +775,7 @@ function renderSidebar() {
   });
   html += '</div>';
 
-  // 即使正在写信或预览附件，侧栏也始终展示当前账号的文件夹，点一下即可切回邮件标签页查阅。
+  // 即使关闭了邮件标签或正在写信/预览附件，侧栏也始终展示账号与文件夹，点击即可统一打开邮件全局浏览页。
   if (state.target.accountId !== null) {
     var folders = (state.boot.folders || []).filter(function (f) { return f.account_id === state.target.accountId; });
     html += '<div class="side-block"><div class="side-title">文件夹</div>';
@@ -818,9 +814,8 @@ function sideItem(opt) {
 
 function switchToMailFolder() {
   closeSidebar();
-  $('#main').classList.remove('reading');
-  activateWorkTab('mail');
-  renderMail();
+  openMailTab({ reloadList: true });
+  renderSidebar();
 }
 
 function onSidebarClick(event) {
@@ -926,7 +921,7 @@ function clearMailNotices() {
   if (root) root.innerHTML = '';
 }
 
-/* 右上角浮出提醒卡片：点一下直接打开那封新邮件，也可以点「✕」关掉。 */
+/* 右上角浮出提醒卡片：点一下直接在新标签页打开那封新邮件，也可以点「✕」关掉。 */
 function showMailNotice(items, count) {
   var root = $('#notifyRoot');
   if (!root) return;
@@ -958,11 +953,7 @@ function showMailNotice(items, count) {
     if (event.target.closest('.n-close')) { dismiss(); return; }
     dismiss();
     if (!top) return;
-    if (activeTabId !== 'mail') {
-      openMessageInTab(top.id, top.subject);
-    } else {
-      openMessage(top.id);
-    }
+    openMessageInTab(top.id, top.subject);
   });
 
   root.appendChild(card);
@@ -997,11 +988,57 @@ function notifyNewMail(sinceId) {
     .catch(function () { });
 }
 
-/* ===================================================================== 邮件列表 */
+/* ===================================================================== 邮件全局浏览标签页 */
+
+function openMailTab(opts) {
+  opts = opts || {};
+  var opened = openWorkTab({
+    id: 'mail',
+    key: 'view:mail',
+    viewName: 'mail',
+    icon: '📬',
+    title: '邮件',
+    cls: 'mail-list-tab',
+    html: '<section class="pane-list" id="listPane"></section>',
+    onMount: function (panel) {
+      var listPane = $('#listPane', panel);
+      if (listPane) {
+        listPane.addEventListener('click', onListPaneClick);
+        listPane.addEventListener('auxclick', function (event) {
+          if (event.button !== 1) return;
+          if (event.target.closest('input,button')) return;
+          var row = event.target.closest('.msg-row');
+          if (!row) return;
+          event.preventDefault();
+          var subjEl = $('.msg-subject', row);
+          openMessageInTab(Number(row.dataset.id), subjEl ? subjEl.textContent : '', { background: true });
+        });
+        listPane.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter' && event.target.id === 'searchInput') {
+            event.preventDefault();
+            doSearch();
+          }
+        });
+      }
+      renderMail();
+    }
+  });
+  if (opened.reused && opts.reloadList) {
+    renderMail();
+  }
+  return opened;
+}
 
 function renderMail() {
   var pane = $('#listPane');
+  if (!pane) return;
   var curFolder = currentFolderRow();
+  var scopeName = currentFolderName();
+  var mailTab = getWorkTab('mail');
+  if (mailTab) {
+    mailTab.tooltip = scopeName ? ('邮件 · ' + scopeName) : '邮件';
+    renderTabBar();
+  }
   var folderActions = '';
   if (curFolder && curFolder.kind === 'custom') {
     folderActions = '  <button class="btn small" data-act="rename-folder">重命名</button>' +
@@ -1011,6 +1048,7 @@ function renderMail() {
   }
   var html = '' +
     '<div class="list-toolbar">' +
+    (scopeName ? '  <span class="mail-scope-pill" title="当前浏览范围：' + esc(scopeName) + '">' + esc(scopeName) + '</span>' : '') +
     '  <div class="seg" id="filterSeg">' +
     ['all:全部', 'unread:未读', 'starred:星标', 'attach:附件'].map(function (item) {
       var parts = item.split(':');
@@ -1023,6 +1061,7 @@ function renderMail() {
     folderActions +
     '  <button class="btn small" data-act="sync-current">收取此账号</button>' +
     '  <button class="btn small" data-act="refresh-list">刷新</button>' +
+    '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
     '</div>' +
     '<div id="batchBar"></div>' +
     '<div class="list-body" id="listBody"></div>' +
@@ -1032,11 +1071,12 @@ function renderMail() {
 }
 
 function currentFolderRow() {
-  if (state.target.folderId === null) return null;
+  if (!state.boot || state.target.folderId === null) return null;
   return (state.boot.folders || []).filter(function (f) { return f.id === state.target.folderId; })[0] || null;
 }
 
 function currentFolderName() {
+  if (!state.boot) return '';
   var folder = currentFolderRow();
   if (folder) return folder.name;
   if (state.target.accountId === null) return '聚合收件箱';
@@ -1075,6 +1115,8 @@ function loadMessages(options) {
 
 function renderMessageList() {
   var body = $('#listBody');
+  if (!body) return;
+  var scrollTop = body.scrollTop;
   var data = state.list;
   if (!data || !data.items.length) {
     body.innerHTML = '<div class="empty"><div class="big">没有邮件</div>' +
@@ -1085,7 +1127,7 @@ function renderMessageList() {
   }
   body.innerHTML = data.items.map(function (item) {
     var checked = state.selection[item.id] ? ' checked' : '';
-    return '<div class="msg-row' + (item.is_read ? '' : ' unread') + (state.current && state.current.id === item.id ? ' is-active' : '') + '" data-id="' + item.id + '">' +
+    return '<div class="msg-row' + (item.is_read ? '' : ' unread') + '" data-id="' + item.id + '">' +
       '<input type="checkbox" data-check="' + item.id + '"' + checked + '>' +
       (item.is_read ? '<span style="width:7px;flex:none"></span>' : '<span class="dot"></span>') +
       '<button class="star-btn' + (item.is_starred ? ' on' : '') + '" data-star="' + item.id + '" title="星标">' + (item.is_starred ? '★' : '☆') + '</button>' +
@@ -1104,6 +1146,7 @@ function renderMessageList() {
       '  </div>' +
       '</div></div>';
   }).join('');
+  body.scrollTop = scrollTop;
   renderPager();
   renderBatchBar();
 }
@@ -1190,16 +1233,17 @@ function onListPaneClick(event) {
   var row = target.closest('.msg-row');
   if (row) {
     var rowId = Number(row.dataset.id);
-    if (event.ctrlKey || event.metaKey) {
-      openMessageInTab(rowId);
-    } else {
-      openMessage(rowId);
-    }
+    var subjNode = $('.msg-subject', row);
+    // 默认在新标签页打开阅读，邮件标签页始终保持全局列表浏览态；按住 Ctrl/Cmd 点击则在后台静默打开标签。
+    openMessageInTab(rowId, subjNode ? subjNode.textContent : '', {
+      background: !!(event.ctrlKey || event.metaKey)
+    });
   }
 }
 
 function doSearch() {
-  state.query = $('#searchInput').value.trim();
+  var searchEl = $('#searchInput');
+  state.query = searchEl ? searchEl.value.trim() : '';
   state.page = 1;
   loadMessages();
 }
@@ -1228,6 +1272,10 @@ function handleBatch(action) {
       api('/api/messages/batch', { method: 'POST', body: { ids: ids, action: inTrash ? 'purge' : 'delete' } })
         .then(function (data) {
           state.selection = {};
+          ids.forEach(function (mid) {
+            var rt = findWorkTabByKey('mail-read:' + mid);
+            if (rt) closeWorkTab(rt.id);
+          });
           toast((inTrash ? '已彻底删除 ' : '已移入「已删除」 ') + data.affected + ' 封', 'ok');
           loadMessages();
           reload();
@@ -1268,7 +1316,7 @@ function syncCurrent() {
   }).catch(function (err) { toast(err.message, 'err'); });
 }
 
-/* ===================================================================== 阅读 */
+/* ===================================================================== 邮件阅读标签页 */
 
 function markMessageReadQuietly(msg, paneRoot) {
   if (!msg || msg.is_read) return;
@@ -1278,63 +1326,29 @@ function markMessageReadQuietly(msg, paneRoot) {
       state.list.items.forEach(function (m) { if (m.id === msg.id) m.is_read = 1; });
       if ($('#listBody')) renderMessageList();
     }
-    var toggle = $('[data-act="toggle-read"]', paneRoot || $('#readPane'));
-    if (toggle) toggle.textContent = '标记为未读';
+    if (paneRoot) {
+      var toggle = $('[data-act="toggle-read"]', paneRoot);
+      if (toggle) toggle.textContent = '标记为未读';
+    }
     if (state.boot) refreshUnreadLocal();
   }).catch(function () { });
 }
 
-function openMessage(id) {
-  api('/api/messages/' + id).then(function (data) {
-    state.current = data.message;
-    state.allowImages = false;
-    renderReader();
-    $('#main').classList.add('reading');
-    markMessageReadQuietly(data.message, $('#readPane'));
-  }).catch(function (err) { toast(err.message, 'err'); });
-}
-
 function refreshUnreadLocal() { reload().catch(function () { }); }
 
-function ensureBodyFrame(url) {
-  var holder = $('#readPane .read-body');
-  if (!holder) return null;
-  var frame = state.bodyFrame;
-  if (!frame) {
-    frame = document.createElement('iframe');
-    frame.id = 'bodyFrame';
-    frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
-    state.bodyFrame = frame;
-  }
-  if (frame.parentNode !== holder) holder.appendChild(frame);
-  if (frame.getAttribute('src') !== url) frame.setAttribute('src', url);
-  return frame;
-}
-
-function detachBodyFrame() {
-  var frame = state.bodyFrame;
-  state.bodyFrame = null;
-  if (!frame) return;
-  if (frame.getAttribute('src') !== 'about:blank') frame.setAttribute('src', 'about:blank');
-  if (frame.parentNode) frame.parentNode.removeChild(frame);
-}
-
-function buildReaderHeadHtml(msg, standalone) {
+function buildReaderHeadHtml(msg) {
   var mt = encodeURIComponent(msg.media_token || '');
   var toList = msg.to || [], ccList = msg.cc || [], bccList = msg.bcc || [];
   var rcpCount = toList.length + ccList.length + bccList.length;
   var rcpLines = '<div class="rcp-line" title="' + esc(addrList(toList)) + '">收件人：' + esc(addrList(toList) || '—') + '</div>' +
     (ccList.length ? '<div class="rcp-line" title="' + esc(addrList(ccList)) + '">抄送：' + esc(addrList(ccList)) + '</div>' : '') +
     (bccList.length ? '<div class="rcp-line" title="' + esc(addrList(bccList)) + '">密送：' + esc(addrList(bccList)) + '</div>' : '');
-  var topNavBtn = standalone
-    ? '<button class="btn small ghost" data-act="close-read">✕ 关闭标签</button>'
-    : '<button class="btn small" data-act="close-read">← 返回</button>';
   var html = '' +
     '<div class="read-head">' +
-    '  <div style="display:flex;align-items:center;gap:8px">' + topNavBtn +
-    (!standalone ? '<button class="btn small" data-act="open-in-tab" title="固定到新标签页，互不干扰对照阅读">新标签打开</button>' : '') +
+    '  <div style="display:flex;align-items:flex-start;gap:10px">' +
+    '    <div class="read-subject" style="flex:1;margin:0 0 6px">' + esc(msg.subject || '(无主题)') + '</div>' +
+    '    <button class="btn small ghost" data-act="close-read" style="flex:none">关闭标签</button>' +
     '  </div>' +
-    '  <div class="read-subject">' + esc(msg.subject || '(无主题)') + '</div>' +
     '  <div class="read-meta">' +
     '    <div class="meta-top">' +
     '      <span class="who">' + esc(addrText(msg.from) || '(未知发件人)') + '</span>' +
@@ -1374,32 +1388,13 @@ function buildReaderHeadHtml(msg, standalone) {
   return html;
 }
 
-function renderReader() {
-  var msg = state.current;
-  var pane = $('#readPane');
-  if (!pane) return;
-  if (!msg) { detachBodyFrame(); pane.innerHTML = ''; return; }
-  var mt = encodeURIComponent(msg.media_token || '');
-  var bodyUrl = '/api/messages/' + msg.id + '/body?images=' + (state.allowImages ? 1 : 0) + '&_mt=' + mt;
-  var head = $('#readHead');
-  if (!head) {
-    pane.innerHTML = '<div id="readHead"></div><div class="read-body"></div>';
-    head = $('#readHead');
-  }
-  head.innerHTML = buildReaderHeadHtml(msg, false);
-  if (state.allowImages) {
-    var b = $('.read-banner', pane);
-    if (b) b.remove();
-  }
-  ensureBodyFrame(bodyUrl);
-}
-
-function openMessageInTab(id, subjectHint) {
+function openMessageInTab(id, subjectHint, opts) {
+  opts = opts || {};
   var key = 'mail-read:' + id;
   var existing = findWorkTabByKey(key);
   if (existing) {
-    activateWorkTab(existing.id);
-    return;
+    if (!opts.background) activateWorkTab(existing.id);
+    return existing;
   }
   var tabFrame = null;
   var tabCtx = { msg: null, allowImages: false };
@@ -1408,6 +1403,7 @@ function openMessageInTab(id, subjectHint) {
     icon: '✉️',
     title: subjectHint || '加载邮件…',
     cls: 'reader-tab',
+    background: !!opts.background,
     html: '<div class="reader-tab-head" style="display:contents"><div class="empty">正在读取邮件…</div></div><div class="read-body"></div>',
     onClose: function () {
       if (tabFrame) {
@@ -1438,7 +1434,7 @@ function openMessageInTab(id, subjectHint) {
     var mt = encodeURIComponent(msg.media_token || '');
     var url = '/api/messages/' + msg.id + '/body?images=' + (tabCtx.allowImages ? 1 : 0) + '&_mt=' + mt;
     var headBox = $('.reader-tab-head', panel);
-    if (headBox) headBox.innerHTML = buildReaderHeadHtml(msg, true);
+    if (headBox) headBox.innerHTML = buildReaderHeadHtml(msg);
     if (tabCtx.allowImages) {
       var banner = $('.read-banner', panel);
       if (banner) banner.remove();
@@ -1460,8 +1456,10 @@ function openMessageInTab(id, subjectHint) {
   });
 
   api('/api/messages/' + id).then(function (data) {
-    if (!getWorkTab(tabId)) return;
+    var tab = getWorkTab(tabId);
+    if (!tab) return;
     tabCtx.msg = data.message;
+    tab.folderId = data.message.folder_id || null;
     setWorkTabTitle(tabId, data.message.subject || '(无主题)');
     renderTabReader();
     markMessageReadQuietly(data.message, panel);
@@ -1469,6 +1467,7 @@ function openMessageInTab(id, subjectHint) {
     var headBox = $('.reader-tab-head', panel);
     if (headBox) headBox.innerHTML = '<div class="empty">读取失败：' + esc(err.message) + '</div>';
   });
+  return opened;
 }
 
 function replyTargetText(msg) {
@@ -1521,10 +1520,6 @@ function dispatchReaderAction(act, btn, rctx) {
   var msg = rctx.msg;
   if (act === 'close-read') { rctx.closeReader(); return; }
   if (!msg) return;
-  if (act === 'open-in-tab') {
-    openMessageInTab(msg.id, msg.subject);
-    return;
-  }
   var mt = encodeURIComponent(msg.media_token || '');
   if (act === 'attach-menu') {
     openAttachmentMenu(msg, Number(btn.dataset.index), btn.dataset.name);
@@ -1547,7 +1542,6 @@ function dispatchReaderAction(act, btn, rctx) {
   if (act === 'toggle-star') {
     api('/api/messages/' + msg.id + '/star', { method: 'POST', body: { is_starred: !msg.is_starred } }).then(function () {
       msg.is_starred = msg.is_starred ? 0 : 1;
-      if (state.current && state.current.id === msg.id) state.current.is_starred = msg.is_starred;
       rctx.rerender();
       if ($('#listBody')) loadMessages({ quiet: true });
     }).catch(function (err) { toast(err.message, 'err'); });
@@ -1556,7 +1550,6 @@ function dispatchReaderAction(act, btn, rctx) {
   if (act === 'toggle-read') {
     api('/api/messages/' + msg.id + '/read', { method: 'POST', body: { is_read: !msg.is_read } }).then(function () {
       msg.is_read = msg.is_read ? 0 : 1;
-      if (state.current && state.current.id === msg.id) state.current.is_read = msg.is_read;
       rctx.rerender();
       if ($('#listBody')) loadMessages({ quiet: true });
       reload().catch(function () { });
@@ -1568,7 +1561,7 @@ function dispatchReaderAction(act, btn, rctx) {
       api('/api/messages/' + msg.id + '/move', { method: 'POST', body: { folder_id: folderId } }).then(function () {
         toast('已移动', 'ok');
         rctx.closeReader();
-        if ($('#listBody')) loadMessages();
+        if ($('#listBody')) loadMessages({ quiet: true });
         reload().catch(function () { });
       }).catch(function (err) { toast(err.message, 'err'); });
     }, msg.account_id);
@@ -1581,7 +1574,7 @@ function dispatchReaderAction(act, btn, rctx) {
         api('/api/messages/' + msg.id + '/delete?purge=1', { method: 'POST' }).then(function () {
           toast('已彻底删除', 'ok');
           rctx.closeReader();
-          if ($('#listBody')) loadMessages();
+          if ($('#listBody')) loadMessages({ quiet: true });
           reload().catch(function () { });
         }).catch(function (err) { toast(err.message, 'err'); });
       });
@@ -1589,7 +1582,7 @@ function dispatchReaderAction(act, btn, rctx) {
       api('/api/messages/' + msg.id + '/delete', { method: 'POST' }).then(function () {
         toast('已移入「已删除」', 'ok');
         rctx.closeReader();
-        if ($('#listBody')) loadMessages();
+        if ($('#listBody')) loadMessages({ quiet: true });
         reload().catch(function () { });
       }).catch(function (err) { toast(err.message, 'err'); });
     }
@@ -1639,23 +1632,6 @@ function dispatchReaderAction(act, btn, rctx) {
       });
     }
   }
-}
-
-function onReaderClick(event) {
-  var btn = event.target.closest('[data-act]');
-  if (!btn) return;
-  dispatchReaderAction(btn.dataset.act, btn, {
-    msg: state.current,
-    paneEl: $('#readPane'),
-    setAllowImages: function () { state.allowImages = true; },
-    ensureFrame: ensureBodyFrame,
-    rerender: renderReader,
-    closeReader: function () {
-      detachBodyFrame();
-      $('#main').classList.remove('reading');
-      state.current = null;
-    }
-  });
 }
 
 /* ===================================================================== 附件操作 */
@@ -4025,11 +4001,7 @@ function promptDeleteFolder() {
   confirmBox('删除文件夹', msg, function () {
     api('/api/folders/' + cur.id, { method: 'DELETE' }).then(function () {
       toast('文件夹已删除', 'ok');
-      if (state.current && state.current.folder_id === cur.id) {
-        detachBodyFrame();
-        $('#main').classList.remove('reading');
-        state.current = null;
-      }
+      closeReaderTabsByFolder(cur.id);
       state.selection = {};
       state.target = { accountId: cur.account_id, folderId: null, kind: 'inbox' };
       reload().then(function () { if ($('#listBody')) renderMail(); });
@@ -4045,11 +4017,7 @@ function promptEmptyFolder() {
   confirmBox('清空' + cur.name, '确定要彻底清空「' + cur.name + '」中的全部 ' + count + ' 封邮件吗？本地 .eml 归档将永久移除且不可恢复。', function () {
     api('/api/folders/' + cur.id + '/empty', { method: 'POST', body: {} }).then(function (data) {
       toast('已清空 ' + (data.deleted || 0) + ' 封邮件', 'ok');
-      if (state.current && state.current.folder_id === cur.id) {
-        detachBodyFrame();
-        $('#main').classList.remove('reading');
-        state.current = null;
-      }
+      closeReaderTabsByFolder(cur.id);
       state.selection = {};
       state.page = 1;
       reload().then(function () { if ($('#listBody')) loadMessages(); });
@@ -4076,8 +4044,7 @@ function bindEvents() {
       }
       var actBtn = event.target.closest('[data-tab-act]');
       if (actBtn) {
-        if (actBtn.dataset.tabAct === 'new-compose') openCompose({});
-        else if (actBtn.dataset.tabAct === 'close-others') closeAllClosableTabs(activeTabId === 'mail' ? 'mail' : activeTabId);
+        if (actBtn.dataset.tabAct === 'close-others') closeAllClosableTabs(activeTabId);
         return;
       }
       var tabEl = event.target.closest('[data-tab-id]');
@@ -4086,28 +4053,12 @@ function bindEvents() {
     tabBar.addEventListener('auxclick', function (event) {
       if (event.button !== 1) return;
       var tabEl = event.target.closest('[data-tab-id]');
-      if (!tabEl || tabEl.dataset.tabPinned === '1') return;
+      if (!tabEl) return;
       event.preventDefault();
       requestCloseWorkTab(tabEl.dataset.tabId);
     });
   }
 
-  $('#listPane').addEventListener('click', onListPaneClick);
-  $('#listPane').addEventListener('auxclick', function (event) {
-    if (event.button !== 1) return;
-    if (event.target.closest('input,button')) return;
-    var row = event.target.closest('.msg-row');
-    if (!row) return;
-    event.preventDefault();
-    openMessageInTab(Number(row.dataset.id));
-  });
-  $('#listPane').addEventListener('keydown', function (event) {
-    if (event.key === 'Enter' && event.target.id === 'searchInput') {
-      event.preventDefault();
-      doSearch();
-    }
-  });
-  $('#readPane').addEventListener('click', onReaderClick);
   $$('.view-btn').forEach(function (btn) {
     btn.addEventListener('click', function () { setView(btn.dataset.view); });
   });

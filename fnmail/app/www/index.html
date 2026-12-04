@@ -61,11 +61,13 @@
     <div id="sideBackdrop" class="side-backdrop"></div>
     <aside class="sidebar" id="sidebar"></aside>
     <main class="main" id="main">
-      <div class="tab-bar" id="tabBar" role="tablist" aria-label="工作区标签页"></div>
+      <div class="tab-bar hidden" id="tabBar" role="tablist" aria-label="工作区标签页"></div>
       <div class="tab-panels" id="tabPanels">
-        <div class="tab-panel is-active" id="mailTabPanel" data-tab-panel="mail">
-          <section class="pane-list" id="listPane"></section>
-          <section class="pane-read" id="readPane"></section>
+        <div class="empty-workspace" id="emptyWorkspace">
+          <div class="empty">
+            <div class="big">当前没有打开的标签页</div>
+            <div>点击左侧邮箱账号或文件夹可统一打开「邮件」浏览页，也可从顶部进入写信、通讯录或账号管理。</div>
+          </div>
         </div>
       </div>
     </main>
