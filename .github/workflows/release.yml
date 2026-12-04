@@ -1,0 +1,85 @@
+name: Build & Publish FPK Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '目标 Release 标签（例如 v1.1.2；留空则自动按 fnmail/manifest 版本号生成）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-fpk:
+    name: Build fnmail.fpk & Attach to Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target release tag
+        id: meta
+        run: |
+          INPUT_TAG="${{ inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            TAG="${{ github.event.release.tag_name }}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER=$(grep -E '^version=' fnmail/manifest | head -n1 | cut -d= -f2 | tr -d '\r\n ')
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Checkout target tag commit if present
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Checking out tag ${TAG}..."
+            git checkout "refs/tags/${TAG}"
+          else
+            echo "Tag ${TAG} not found; building from current HEAD (${GITHUB_SHA})."
+          fi
+
+      - name: Run test suite & build fnmail.fpk
+        run: |
+          mkdir -p dist
+          python3 scripts/build_fpk.py --output dist/fnmail.fpk
+          ls -lh dist/fnmail.fpk
+          sha256sum dist/fnmail.fpk
+
+      - name: Upload Actions build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnmail-${{ steps.meta.outputs.tag }}-fpk
+          path: dist/fnmail.fpk
+          if-no-files-found: error
+
+      - name: Attach fnmail.fpk to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Uploading dist/fnmail.fpk to existing release ${TAG}..."
+            gh release upload "${TAG}" dist/fnmail.fpk --clobber -R "${GITHUB_REPOSITORY}"
+          else
+            echo "Creating release ${TAG} and attaching dist/fnmail.fpk..."
+            gh release create "${TAG}" dist/fnmail.fpk \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi

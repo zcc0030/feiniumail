@@ -171,6 +171,9 @@ def build_fpk(output_path, run_tests=True):
     manifest_bytes = format_fpk_manifest(entries, checksum)
 
     print("[4/4] 封装飞牛安装包 %s (checksum=%s)..." % (os.path.basename(output_path), checksum))
+    parent_dir = os.path.dirname(output_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
     tmp_out = output_path + ".building"
     try:
         with open(tmp_out, "wb") as raw_fh:
