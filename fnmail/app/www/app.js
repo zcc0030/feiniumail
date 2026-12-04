@@ -100,7 +100,7 @@ function api(path, options) {
       url.searchParams.set(key, value);
     });
   }
-  var headers = {};
+  var headers = { 'X-Requested-With': 'FeiniuMail' };
   if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
   var body;
   if (options.body !== undefined && options.body !== null) {
@@ -998,8 +998,8 @@ function renderReader() {
   var msg = state.current;
   var pane = $('#readPane');
   if (!msg) { detachBodyFrame(); pane.innerHTML = ''; return; }
-  var token = encodeURIComponent(state.token);
-  var bodyUrl = '/api/messages/' + msg.id + '/body?images=' + (state.allowImages ? 1 : 0) + '&_t=' + token;
+  var mt = encodeURIComponent(msg.media_token || '');
+  var bodyUrl = '/api/messages/' + msg.id + '/body?images=' + (state.allowImages ? 1 : 0) + '&_mt=' + mt;
   var toList = msg.to || [], ccList = msg.cc || [], bccList = msg.bcc || [];
   // 群发邮件下收件人可达成百上千条，默认只占一行，其余内容折叠，需要时再展开。
   var rcpCount = toList.length + ccList.length + bccList.length;
@@ -1029,7 +1029,7 @@ function renderReader() {
     '  <button class="btn small" data-act="move-msg">移动到…</button>' +
     (msg.is_draft ? '<button class="btn small primary" data-act="edit-draft">继续编辑</button>' : '') +
     '  <div class="spacer"></div>' +
-    '  <a class="btn small" href="/api/messages/' + msg.id + '/raw?_t=' + token + '">下载原邮件</a>' +
+    '  <a class="btn small" href="/api/messages/' + msg.id + '/raw?_mt=' + mt + '">下载原邮件</a>' +
     '  <button class="btn small danger" data-act="delete-msg">' + (msg.folder_kind === 'trash' ? '彻底删除' : '删除') + '</button>' +
     '</div>';
   if (msg.remote_images) {
@@ -1062,7 +1062,7 @@ function onReaderClick(event) {
   var msg = state.current;
   if (act === 'close-read') { detachBodyFrame(); $('#main').classList.remove('reading'); state.current = null; return; }
   if (!msg) return;
-  var token = encodeURIComponent(state.token);
+  var mt = encodeURIComponent(msg.media_token || '');
   if (act === 'attach-menu') {
     openAttachmentMenu(msg, Number(btn.dataset.index), btn.dataset.name);
     return;
@@ -1077,7 +1077,7 @@ function onReaderClick(event) {
   }
   if (act === 'show-images') {
     state.allowImages = true;
-    ensureBodyFrame('/api/messages/' + msg.id + '/body?images=1&_t=' + token);
+    ensureBodyFrame('/api/messages/' + msg.id + '/body?images=1&_mt=' + mt);
     var banner = $('.read-banner'); if (banner) banner.remove();
     return;
   }
@@ -1277,8 +1277,9 @@ function openAttachHostTip(proceed) {
 
 function openAttachmentMenu(msg, index, name) {
   var label = name || '附件';
-  var downloadUrl = '/api/messages/' + msg.id + '/parts/' + index + '?_t=' + encodeURIComponent(state.token);
-  var previewUrl = '/api/messages/' + msg.id + '/parts/' + index + '?inline=1&_t=' + encodeURIComponent(state.token);
+  var mt = encodeURIComponent(msg.media_token || '');
+  var downloadUrl = '/api/messages/' + msg.id + '/parts/' + index + '?_mt=' + mt;
+  var previewUrl = '/api/messages/' + msg.id + '/parts/' + index + '?inline=1&_mt=' + mt;
   // 预览完全在浏览器里渲染，跟有没有飞牛宿主无关，所以放在最前面。
   var canPreview = !!(window.FnmailPreview && window.FnmailPreview.canPreview(label));
   loadFnOsSdk().then(function (sdk) {
@@ -1346,33 +1347,6 @@ function openAttachmentByHost(msg, index, label, downloadUrl) {
     });
 }
 
-/* 转发时把原邮件的附件一并带走。附件本来就归档在 NAS 上，这里按部件索引直接读回来
-   （同源地址带访问口令），转成 base64 交给写信接口即可；用户既不用先另存再重新选择，
-   也不会多出文件对话框。 */
-function fetchAttachmentData(messageId, attachment) {
-  var url = '/api/messages/' + messageId + '/parts/' + attachment.part_index +
-    '?_t=' + encodeURIComponent(state.token);
-  var blob = null;
-  return fetch(url).then(function (resp) {
-    if (!resp.ok) throw new Error('附件读取失败（HTTP ' + resp.status + '）');
-    return resp.blob();
-  }).then(function (result) {
-    blob = result;
-    return new Promise(function (resolve, reject) {
-      var reader = new FileReader();
-      reader.onload = function () { resolve(String(reader.result)); };
-      reader.onerror = function () { reject(reader.error || new Error('附件读取失败')); };
-      reader.readAsDataURL(blob);
-    });
-  }).then(function (dataUrl) {
-    return {
-      filename: attachment.filename || '附件',
-      content_type: attachment.content_type || 'application/octet-stream',
-      size: attachment.size || blob.size,
-      data: dataUrl.indexOf(',') >= 0 ? dataUrl.split(',')[1] : dataUrl
-    };
-  });
-}
 
 function quoteHtml(msg, withHeader) {
   var head = '';

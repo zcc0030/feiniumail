@@ -86,6 +86,8 @@ class AppContext(object):
             mailbox_root, fallback_roots=[legacy_mailbox], shared_mode=shared_mode
         )
         self.secret = self._load_secret()
+        self.login_limiter = security.LoginRateLimiter()
+        self._log_lock = threading.Lock()
         self.sync_state = {}
         self.sync_manager = None
         self.www_dir = self._resolve_www()
@@ -216,13 +218,34 @@ class AppContext(object):
     def check_token(self, token):
         return security.verify_session(self.secret, token or "", self.password_version)
 
+    def issue_media_ticket(self, message_id):
+        return security.issue_media_ticket(self.secret, self.password_version, message_id)
+
+    def check_media_ticket(self, ticket, message_id):
+        return security.verify_media_ticket(self.secret, ticket or "", self.password_version, message_id)
+
     # --- 日志 ---
+    def _maybe_rotate_logfile(self, max_bytes=10 * 1024 * 1024):
+        if not self.log_file or not os.path.isfile(self.log_file):
+            return
+        try:
+            if os.path.getsize(self.log_file) < max_bytes:
+                return
+            import shutil
+
+            shutil.copyfile(self.log_file, self.log_file + ".1")
+            os.truncate(self.log_file, 0)
+        except OSError:
+            pass
+
     def log(self, level, source, message):
         line = "%s [%s] %s: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), level, source, message)
-        try:
-            print(line, flush=True)
-        except Exception:
-            pass
+        with self._log_lock:
+            self._maybe_rotate_logfile()
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
         try:
             repo.add_log(self, level, source, message)
         except Exception:
@@ -446,6 +469,7 @@ def message_detail(ctx, message_id):
         "is_starred": row.get("is_starred") or 0,
         "is_draft": row.get("is_draft") or 0,
         "message_id": row.get("message_id") or "",
+        "media_token": ctx.issue_media_ticket(row["id"]),
         "attachments": attach_rows,
         "has_eml": bool(parsed),
         "has_html": False,
@@ -563,11 +587,11 @@ def parse_message_cached(ctx, row):
 ROUTES = []
 
 
-def route(method, pattern, auth=True):
+def route(method, pattern, auth=True, media_auth=False):
     compiled = re.compile("^" + pattern + "$")
 
     def decorator(fn):
-        ROUTES.append((method, compiled, auth, fn))
+        ROUTES.append((method, compiled, auth, media_auth, fn))
         return fn
 
     return decorator
@@ -582,6 +606,10 @@ class Request(object):
         self.body = body
         self.token = token
         self.params = {}
+
+    def client_ip(self):
+        addr = getattr(self.handler, "client_address", None)
+        return str(addr[0]) if addr and len(addr) > 0 else "unknown"
 
     # --- 请求参数 ---
     def json(self):
@@ -660,11 +688,19 @@ def api_session_setup(ctx, req, params):
 def api_session_login(ctx, req, params):
     if ctx.setup_required:
         raise ApiError(u"尚未设置访问口令", 409)
+    ip = req.client_ip()
+    wait_sec = ctx.login_limiter.check(ip)
+    if wait_sec > 0:
+        raise ApiError(u"口令错误次数过多，请 %d 秒后再试" % wait_sec, 429)
     payload = req.json()
     password = payload.get("password") or ""
     if not ctx.verify_password(password):
-        ctx.log("warn", "auth", u"登录失败：口令错误")
+        locked = ctx.login_limiter.record_failure(ip)
+        ctx.log("warn", "auth", u"登录失败：口令错误（来源 %s）" % ip)
+        if locked:
+            raise ApiError(u"口令连续错误次数过多，已临时锁定 %d 秒" % locked, 429)
         raise ApiError(u"口令不正确", 401)
+    ctx.login_limiter.reset(ip)
     token = ctx.issue_token()
     req.handler.set_cookie(token)
     req.send_json({"ok": True, "token": token})
@@ -678,13 +714,21 @@ def api_session_logout(ctx, req, params):
 
 @route("POST", r"/api/password")
 def api_change_password(ctx, req, params):
+    ip = req.client_ip()
+    wait_sec = ctx.login_limiter.check(ip)
+    if wait_sec > 0:
+        raise ApiError(u"口令错误次数过多，请 %d 秒后再试" % wait_sec, 429)
     payload = req.json()
     old = payload.get("old_password") or ""
     new = (payload.get("new_password") or "").strip()
     if not ctx.verify_password(old):
+        locked = ctx.login_limiter.record_failure(ip)
+        if locked:
+            raise ApiError(u"原口令连续错误次数过多，已临时锁定 %d 秒" % locked, 429)
         raise ApiError(u"原口令不正确", 401)
     if len(new) < 6:
         raise ApiError(u"新口令至少需要 6 位")
+    ctx.login_limiter.reset(ip)
     ctx.set_password(new)
     token = ctx.issue_token()
     req.handler.set_cookie(token)
@@ -720,7 +764,7 @@ def api_env(ctx, req, params):
     )
 
 
-@route("GET", r"/api/port-check", auth=False)
+@route("GET", r"/api/port-check", auth=True)
 def api_port_check(ctx, req, params):
     port = req.int_param("port")
     if port is None:
@@ -943,15 +987,42 @@ def api_message_get(ctx, req, params):
     req.send_json({"message": message_detail(ctx, params["message_id"])})
 
 
-@route("GET", r"/api/messages/(?P<message_id>\d+)/body")
+SAFE_INLINE_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+    "image/avif",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "application/pdf",
+}
+PART_SANDBOX_CSP = (
+    "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'"
+)
+
+
+@route("GET", r"/api/messages/(?P<message_id>\d+)/body", auth=True, media_auth=True)
 def api_message_body(ctx, req, params):
     allow_images = req.param("images") == "1"
-    suffix = "?inline=1&_t=%s" % quote(req.token or "")
-    document = render_body(ctx, params["message_id"], allow_images, suffix)
-    req.handler.send_bytes(document, "text/html; charset=utf-8")
+    mid = params["message_id"]
+    mt = (req.param("_mt") or "").strip()
+    if not mt or not ctx.check_media_ticket(mt, mid):
+        mt = ctx.issue_media_ticket(mid)
+    suffix = "?inline=1&_mt=%s" % quote(mt)
+    document = render_body(ctx, mid, allow_images, suffix)
+    img_src = "'self' data: http: https:" if allow_images else "'self' data:"
+    csp = "default-src 'none'; img-src %s; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'" % img_src
+    req.handler.send_bytes(
+        document,
+        "text/html; charset=utf-8",
+        extra_headers={"Content-Security-Policy": csp},
+    )
 
 
-@route("GET", r"/api/messages/(?P<message_id>\d+)/raw")
+@route("GET", r"/api/messages/(?P<message_id>\d+)/raw", auth=True, media_auth=True)
 def api_message_raw(ctx, req, params):
     row = repo.get_message(ctx, params["message_id"])
     if row is None:
@@ -963,11 +1034,14 @@ def api_message_raw(ctx, req, params):
     req.handler.send_bytes(
         raw,
         "message/rfc822",
-        extra_headers={"Content-Disposition": content_disposition(name)},
+        extra_headers={
+            "Content-Disposition": content_disposition(name, inline=False),
+            "Content-Security-Policy": PART_SANDBOX_CSP,
+        },
     )
 
 
-@route("GET", r"/api/messages/(?P<message_id>\d+)/parts/(?P<index>\d+)")
+@route("GET", r"/api/messages/(?P<message_id>\d+)/parts/(?P<index>\d+)", auth=True, media_auth=True)
 def api_message_part(ctx, req, params):
     row = repo.get_message(ctx, params["message_id"])
     if row is None:
@@ -978,9 +1052,23 @@ def api_message_part(ctx, req, params):
     part = mailparser.part_payload_safe(raw, int(params["index"]))
     if part is None:
         raise ApiError(u"附件不存在", 404)
-    inline = req.param("inline") == "1"
-    headers = {"Content-Disposition": content_disposition(part["filename"], inline=inline)}
-    req.handler.send_bytes(part["data"], part["content_type"] or "application/octet-stream", extra_headers=headers)
+    want_inline = req.param("inline") == "1"
+    raw_ctype = (part["content_type"] or "application/octet-stream").split(";", 1)[0].strip().lower()
+    fetch_dest = (req.handler.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+    is_safe_inline = (
+        raw_ctype in SAFE_INLINE_TYPES
+        or raw_ctype.startswith(("audio/", "video/"))
+        or (raw_ctype == "image/svg+xml" and fetch_dest == "image")
+    )
+    inline = bool(want_inline and is_safe_inline)
+    out_ctype = raw_ctype or "application/octet-stream"
+    if not inline and raw_ctype in ("text/html", "application/xhtml+xml", "text/javascript", "application/javascript", "image/svg+xml"):
+        out_ctype = "application/octet-stream"
+    headers = {
+        "Content-Disposition": content_disposition(part["filename"], inline=inline),
+        "Content-Security-Policy": PART_SANDBOX_CSP,
+    }
+    req.handler.send_bytes(part["data"], out_ctype, extra_headers=headers)
 
 
 @route("POST", r"/api/messages/(?P<message_id>\d+)/parts/(?P<index>\d+)/export")
@@ -1233,7 +1321,15 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # 屏蔽默认的每请求日志
         return
 
-    def _token(self, query):
+    def finish(self):
+        try:
+            if self.ctx is not None:
+                self.ctx.db.close()
+        except Exception:
+            pass
+        BaseHTTPRequestHandler.finish(self)
+
+    def _token(self):
         header = self.headers.get("Authorization") or ""
         if header.lower().startswith("bearer "):
             return header[7:].strip()
@@ -1242,10 +1338,23 @@ class Handler(BaseHTTPRequestHandler):
             name, _, value = chunk.strip().partition("=")
             if name == COOKIE_NAME:
                 return value
-        values = query.get("_t")
-        if values:
-            return values[0]
         return ""
+
+    def _check_csrf(self):
+        """对状态修改请求实施同源与防伪头校验，阻断跨站表单 CSRF。"""
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip()
+        if origin and origin.lower() != "null" and host:
+            parsed_origin = urlparse(origin)
+            if (parsed_origin.netloc or "").lower() != host.lower():
+                return False, u"跨站请求已被拦截（Origin 不匹配）"
+        auth_hdr = (self.headers.get("Authorization") or "").strip().lower()
+        has_bearer = auth_hdr.startswith("bearer ")
+        has_xreq = bool((self.headers.get("X-Requested-With") or "").strip())
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if not (has_bearer or has_xreq or ctype == "application/json"):
+            return False, u"缺少安全校验请求头，已拒绝跨站请求"
+        return True, ""
 
     def set_cookie(self, token):
         self._cookie = "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (
@@ -1318,7 +1427,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(u"请求体过大", 413)
             return
         body = self.rfile.read(length) if length else b""
-        token = self._token(query)
+        token = self._token()
 
         if path.startswith("/api/"):
             self._handle_api(ctx, method, path, query, body, token)
@@ -1327,15 +1436,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_api(self, ctx, method, path, query, body, token):
         allowed = []
-        for route_method, pattern, needs_auth, handler in ROUTES:
+        for route_method, pattern, needs_auth, media_auth, handler in ROUTES:
             match = pattern.match(path)
             if not match:
                 continue
             if route_method != method:
                 allowed.append(route_method)
                 continue
+            if method in ("POST", "PUT", "DELETE"):
+                ok_csrf, csrf_msg = self._check_csrf()
+                if not ok_csrf:
+                    self._send_error(csrf_msg, 403)
+                    return
+            params = {key: value for key, value in match.groupdict().items()}
             if needs_auth:
                 payload = ctx.check_token(token)
+                if payload is None and media_auth and "message_id" in params:
+                    mt = (query.get("_mt") or [""])[0]
+                    payload = ctx.check_media_ticket(mt, params["message_id"])
                 if payload is None:
                     self._send_error(
                         u"访问口令未设置，请先完成初始化" if ctx.setup_required else u"登录状态已失效，请重新登录",
@@ -1343,7 +1461,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return
             request = Request(self, method, path, query, body, token)
-            request.params = {key: value for key, value in match.groupdict().items()}
+            request.params = params
             try:
                 handler(ctx, request, request.params)
             except ApiError as exc:

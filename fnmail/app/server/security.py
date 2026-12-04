@@ -129,6 +129,102 @@ def verify_session(key, token, password_version, now=None):
     return payload
 
 
+MEDIA_TICKET_TTL = 4 * 3600
+
+
+def issue_media_ticket(key, password_version, message_id, ttl=MEDIA_TICKET_TTL, now=None):
+    """签发仅限单封邮件只读资源（正文、内嵌图、附件、原文）使用的短效签名票据。"""
+    now = int(now if now is not None else time.time())
+    payload = {
+        "pv": int(password_version),
+        "mid": int(message_id),
+        "exp": now + int(ttl),
+        "s": "media",
+    }
+    body = b64e(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(key, b"fnmail-media:" + body.encode("ascii"), hashlib.sha256).digest()[:16]
+    return body + "." + b64e(sig)
+
+
+def verify_media_ticket(key, ticket, password_version, message_id, now=None):
+    if not ticket or "." not in ticket:
+        return None
+    body, _, sig = ticket.partition(".")
+    expect = hmac.new(key, b"fnmail-media:" + body.encode("ascii"), hashlib.sha256).digest()[:16]
+    try:
+        if not hmac.compare_digest(b64d(sig), expect):
+            return None
+        payload = json.loads(b64d(body).decode("utf-8"))
+    except Exception:
+        return None
+    now = int(now if now is not None else time.time())
+    if payload.get("s") != "media":
+        return None
+    if int(payload.get("exp", 0)) < now:
+        return None
+    if int(payload.get("pv", -1)) != int(password_version):
+        return None
+    if int(payload.get("mid", -1)) != int(message_id):
+        return None
+    return payload
+
+
+class LoginRateLimiter(object):
+    """滑动窗口防暴力破解限流器：按客户端 IP 统计口令验证失败次数。"""
+
+    def __init__(self, max_failures=8, window_sec=300, lockout_sec=300):
+        import threading
+
+        self.max_failures = int(max_failures)
+        self.window_sec = int(window_sec)
+        self.lockout_sec = int(lockout_sec)
+        self._lock = threading.Lock()
+        self._records = {}
+
+    def check(self, key, now=None):
+        """返回剩余锁定秒数；0 表示允许尝试。"""
+        now = float(now if now is not None else time.time())
+        key = str(key or "unknown")
+        with self._lock:
+            entry = self._records.get(key)
+            if not entry:
+                return 0
+            locked_until = entry.get("locked_until", 0.0)
+            if locked_until > now:
+                return max(1, int(round(locked_until - now)))
+            if locked_until and locked_until <= now:
+                self._records.pop(key, None)
+            return 0
+
+    def record_failure(self, key, now=None):
+        now = float(now if now is not None else time.time())
+        key = str(key or "unknown")
+        with self._lock:
+            if len(self._records) > 2048:
+                cutoff = now - max(self.window_sec, self.lockout_sec)
+                stale = [k for k, v in self._records.items() if v.get("last", 0) < cutoff]
+                for k in stale:
+                    self._records.pop(k, None)
+            entry = self._records.get(key)
+            if not entry:
+                entry = {"fails": [], "locked_until": 0.0, "last": now}
+                self._records[key] = entry
+            cutoff = now - self.window_sec
+            entry["fails"] = [t for t in entry["fails"] if t >= cutoff]
+            entry["fails"].append(now)
+            entry["last"] = now
+            if len(entry["fails"]) >= self.max_failures:
+                entry["locked_until"] = now + self.lockout_sec
+                entry["fails"] = []
+                return self.lockout_sec
+            return 0
+
+    def reset(self, key):
+        key = str(key or "unknown")
+        with self._lock:
+            self._records.pop(key, None)
+
+
 def secure_write(path, data, mode=0o600):
     directory = os.path.dirname(path)
     if directory:
