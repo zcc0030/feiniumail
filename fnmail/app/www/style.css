@@ -274,9 +274,163 @@ textarea.addr-box {
 .side-foot { padding: 10px 8px; margin-top: auto; display: flex; flex-wrap: wrap; gap: 6px; }
 .side-foot .btn { flex: 1 1 auto; }
 
-/* ---------------------------------------------------------------- 列表区 */
+/* ---------------------------------------------------------------- 多标签工作区与列表区 */
 
-.main { position: relative; flex: 1; min-width: 0; display: flex; }
+.main {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+}
+
+.tab-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  min-height: 38px;
+  padding: 6px 10px 0;
+  background: #eaeff6;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.tab-strip {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tab-strip::-webkit-scrollbar { display: none; }
+
+.work-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 31px;
+  min-width: 92px;
+  max-width: 224px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  background: rgba(255, 255, 255, .52);
+  color: var(--text-2);
+  font-size: 12.5px;
+  cursor: pointer;
+  user-select: none;
+  flex: 0 0 auto;
+  transition: background .14s, color .14s;
+}
+.work-tab[data-tab-pinned="1"] { min-width: auto; padding: 0 12px; }
+.work-tab:hover { background: rgba(255, 255, 255, .86); color: var(--text); }
+.work-tab.is-active {
+  background: #fff;
+  color: var(--brand);
+  border-color: var(--line);
+  font-weight: 600;
+  z-index: 2;
+}
+.work-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: #fff;
+}
+.work-tab .tab-ico { flex: none; font-size: 13px; line-height: 1; }
+.work-tab .tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.work-tab .tab-dirty {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex: none;
+}
+.work-tab .tab-badge {
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--brand);
+  color: #fff;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  flex: none;
+}
+.work-tab .tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+}
+.work-tab .tab-close:hover { background: #fdecec; color: var(--danger); }
+
+.tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-bottom: 4px;
+  flex: none;
+}
+.tab-act-btn {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .68);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tab-act-btn:hover { background: #fff; border-color: var(--line); color: var(--brand); }
+
+.tab-panels {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.tab-panel {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+  background: #fff;
+}
+.tab-panel.is-active { display: flex; }
+#mailTabPanel { flex-direction: row; }
+
 .pane-list { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 
 .list-toolbar {
@@ -368,7 +522,7 @@ textarea.addr-box {
   background: #fff;
   z-index: 5;
 }
-.main.reading .pane-read { display: flex; }
+.main.reading #mailTabPanel .pane-read { display: flex; }
 /* 阅读区头部容器：自身不产生盒子，其子元素直接参与 .pane-read 的纵向 flex 布局。
    之所以单独包一层，是为了让 .read-body（含正文字 iframe）能常驻不被重建。 */
 #readHead { display: contents; }
@@ -471,6 +625,7 @@ button.attach-item { font: inherit; font-size: 12px; text-align: left; cursor: p
 /* ---------------------------------------------------------------- 面板/卡片 */
 
 .panel { padding: 16px; overflow-y: auto; }
+.tab-panel > .panel { flex: 1; min-height: 0; }
 .panel-head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
 .panel-head h2 { margin: 0; font-size: 16px; }
 .card {
@@ -567,31 +722,77 @@ table.simple .nowrap { white-space: nowrap; }
 }
 .modal.compose .modal-head { padding: 10px 16px; }
 .modal.compose .modal-foot { padding: 8px 16px; }
-/* 把文件拖进写信窗口时整窗高亮，并提示松开后的结果 */
-.modal.compose.drag-over {
+/* 把文件拖进写信窗口/标签页时高亮，并提示松开后的结果 */
+.modal.compose.drag-over,
+.tab-panel.compose-tab.drag-over {
   outline: 2px dashed var(--brand);
   outline-offset: -6px;
 }
-.modal.compose.drag-over::after {
+.modal.compose.drag-over::after,
+.tab-panel.compose-tab.drag-over::after {
   content: '松开即可添加为附件';
   position: absolute;
   inset: 0;
+  z-index: 15;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 12px;
+  border-radius: 8px;
   background: rgba(43, 125, 233, .08);
   color: var(--brand);
   font-size: 16px;
+  font-weight: 600;
   pointer-events: none;
 }
+
+.work-page-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: #fbfcfe;
+  flex: none;
+  flex-wrap: wrap;
+}
+.work-page-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.work-page-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px;
+}
+.work-page-inner {
+  max-width: 860px;
+  width: 100%;
+  margin: 0 auto;
+}
+.work-page-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+  flex: none;
+  flex-wrap: wrap;
+}
+
 .compose-body {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 10px 16px 6px;
-  overflow: hidden;
+  padding: 12px 18px 8px;
+  overflow-y: auto;
 }
 .compose-body > .field-row,
 .compose-body > .field { flex: none; margin-bottom: 8px; }
@@ -845,9 +1046,9 @@ table.simple .nowrap { white-space: nowrap; }
   flex: 1;
   min-height: 0;
   min-width: 0;
-  width: calc(100% - 32px);
-  max-width: calc(100% - 32px);
-  margin: 10px auto 0;
+  width: calc(100% - 24px);
+  max-width: calc(100% - 24px);
+  margin: 10px auto 12px;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius);

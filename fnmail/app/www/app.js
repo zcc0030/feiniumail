@@ -239,8 +239,6 @@ function closeModal() {
     $('#modalRoot').classList.add('hidden');
     $('#modalRoot').innerHTML = '';
   }
-  // 写信期间跳过的列表 / 侧栏刷新，在这里一次性补上。
-  if (top && top.options && top.options.cls === 'compose') flushDeferredRefresh();
 }
 
 function closeAllModals() {
@@ -252,6 +250,256 @@ function modalHeader(title, extra) {
     (extra || '') + '<div class="spacer"></div>' +
     '<button class="btn ghost small" data-act="close-modal">关闭</button></div>';
 }
+
+/* ===================================================================== 多标签工作区 */
+
+var workTabs = [];
+var activeTabId = 'mail';
+var tabSeq = 0;
+
+function initWorkTabs() {
+  var mailPanel = $('#mailTabPanel');
+  if (!workTabs.length) {
+    workTabs.push({
+      id: 'mail',
+      key: 'view:mail',
+      viewName: 'mail',
+      icon: '📬',
+      title: '邮件',
+      pinned: true,
+      dirty: false,
+      panel: mailPanel,
+      options: {}
+    });
+  } else if (mailPanel) {
+    workTabs[0].panel = mailPanel;
+  }
+  activeTabId = 'mail';
+  renderTabBar();
+}
+
+function getWorkTab(id) {
+  for (var i = 0; i < workTabs.length; i++) {
+    if (workTabs[i].id === id) return workTabs[i];
+  }
+  return null;
+}
+
+function findWorkTabByKey(key) {
+  if (!key) return null;
+  for (var i = 0; i < workTabs.length; i++) {
+    if (workTabs[i].key === key) return workTabs[i];
+  }
+  return null;
+}
+
+function renderTabBar() {
+  var bar = $('#tabBar');
+  if (!bar) return;
+  if (!workTabs.length) initWorkTabs();
+  var unreadTotal = (state.boot && state.boot.unread && state.boot.unread.total) || 0;
+  var closableCount = workTabs.filter(function (t) { return !t.pinned; }).length;
+  var stripHtml = workTabs.map(function (tab) {
+    var active = tab.id === activeTabId ? ' is-active' : '';
+    var badge = (tab.id === 'mail' && unreadTotal > 0)
+      ? '<span class="tab-badge">' + unreadTotal + '</span>'
+      : '';
+    var dirty = (!tab.pinned && tab.dirty)
+      ? '<span class="tab-dirty" title="有未保存的内容"></span>'
+      : '';
+    var closeBtn = tab.pinned
+      ? ''
+      : '<button type="button" class="tab-close" data-tab-close="' + esc(tab.id) + '" title="关闭标签页">×</button>';
+    return '<div class="work-tab' + active + '" role="tab" data-tab-id="' + esc(tab.id) + '"' +
+      (tab.pinned ? ' data-tab-pinned="1"' : '') + ' title="' + esc(tab.title) + '">' +
+      '<span class="tab-ico">' + (tab.icon || '📄') + '</span>' +
+      '<span class="tab-title">' + esc(tab.title || '未命名') + '</span>' +
+      dirty + badge + closeBtn +
+      '</div>';
+  }).join('');
+
+  var actionsHtml = '<div class="tab-actions">' +
+    '<button type="button" class="tab-act-btn" data-tab-act="new-compose" title="新建写信标签页">＋ 写信</button>' +
+    (closableCount >= 2 ? '<button type="button" class="tab-act-btn" data-tab-act="close-others" title="关闭其余已打开的标签页">关闭其他</button>' : '') +
+    '</div>';
+
+  bar.innerHTML = '<div class="tab-strip">' + stripHtml + '</div>' + actionsHtml;
+  var activeNode = bar.querySelector('.work-tab.is-active');
+  if (activeNode && typeof activeNode.scrollIntoView === 'function') {
+    try { activeNode.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) { }
+  }
+}
+
+function syncViewButtonsAndSidebar() {
+  var current = getWorkTab(activeTabId);
+  var v = (current && current.viewName) || '';
+  state.view = v || 'tab';
+  $$('.view-btn').forEach(function (btn) {
+    btn.classList.toggle('is-active', !!v && btn.dataset.view === v);
+  });
+  renderSidebar();
+}
+
+function activateWorkTab(id) {
+  var tab = getWorkTab(id);
+  if (!tab) return;
+  activeTabId = id;
+  workTabs.forEach(function (item) {
+    if (item.panel) item.panel.classList.toggle('is-active', item.id === id);
+  });
+  syncViewButtonsAndSidebar();
+  renderTabBar();
+  if (tab.options && typeof tab.options.onActivate === 'function') {
+    try { tab.options.onActivate(tab.panel, tab.id); } catch (e) { }
+  }
+}
+
+function openWorkTab(options) {
+  options = options || {};
+  if (!workTabs.length) initWorkTabs();
+  if (options.key) {
+    var existing = findWorkTabByKey(options.key);
+    if (existing) {
+      activateWorkTab(existing.id);
+      return { id: existing.id, panel: existing.panel, reused: true };
+    }
+  }
+  var id = options.id || ('tab_' + (++tabSeq));
+  var panelsRoot = $('#tabPanels');
+  var panel = document.createElement('div');
+  panel.className = 'tab-panel' + (options.cls ? ' ' + options.cls : '');
+  panel.setAttribute('data-tab-panel', id);
+  panel.innerHTML = options.html || '';
+  if (panelsRoot) panelsRoot.appendChild(panel);
+
+  panel.addEventListener('click', function (event) {
+    if (event.target.closest('[data-tab-close-self]')) {
+      requestCloseWorkTab(id);
+    }
+  });
+
+  var entry = {
+    id: id,
+    key: options.key || '',
+    viewName: options.viewName || '',
+    icon: options.icon || '📄',
+    title: options.title || '新标签页',
+    pinned: false,
+    dirty: false,
+    panel: panel,
+    options: options
+  };
+  workTabs.push(entry);
+  activateWorkTab(id);
+  if (typeof options.onMount === 'function') {
+    options.onMount(panel, id);
+  }
+  return { id: id, panel: panel, reused: false };
+}
+
+function requestCloseWorkTab(id) {
+  var tab = getWorkTab(id);
+  if (!tab || tab.pinned) return;
+  if (tab.options && typeof tab.options.beforeClose === 'function') {
+    var allow = tab.options.beforeClose(function () { closeWorkTab(id); });
+    if (allow === false) return;
+  }
+  closeWorkTab(id);
+}
+
+function closeWorkTab(id) {
+  var idx = -1;
+  for (var i = 0; i < workTabs.length; i++) {
+    if (workTabs[i].id === id) { idx = i; break; }
+  }
+  if (idx < 0 || workTabs[idx].pinned) return;
+  var removed = workTabs.splice(idx, 1)[0];
+  if (removed.panel && removed.panel.parentNode) {
+    removed.panel.parentNode.removeChild(removed.panel);
+  }
+  if (removed.options && typeof removed.options.onClose === 'function') {
+    try { removed.options.onClose(); } catch (e) { }
+  }
+  if (activeTabId === id) {
+    var nextIdx = Math.min(idx, workTabs.length - 1);
+    var nextId = (workTabs[nextIdx] && workTabs[nextIdx].id) || 'mail';
+    activateWorkTab(nextId);
+  } else {
+    renderTabBar();
+  }
+}
+
+function closeAllClosableTabs(keepId) {
+  var targets = workTabs.filter(function (t) { return !t.pinned && t.id !== keepId; });
+  function step(index) {
+    if (index >= targets.length) return;
+    var tab = getWorkTab(targets[index].id);
+    if (!tab) { step(index + 1); return; }
+    if (tab.options && typeof tab.options.beforeClose === 'function') {
+      activateWorkTab(tab.id);
+      var allow = tab.options.beforeClose(function () {
+        closeWorkTab(tab.id);
+        step(index + 1);
+      });
+      if (allow === false) return;
+    }
+    closeWorkTab(tab.id);
+    step(index + 1);
+  }
+  step(0);
+}
+
+function resetAllWorkTabs() {
+  for (var i = workTabs.length - 1; i >= 0; i--) {
+    if (!workTabs[i].pinned) {
+      var tab = workTabs.splice(i, 1)[0];
+      if (tab.panel && tab.panel.parentNode) tab.panel.parentNode.removeChild(tab.panel);
+      if (tab.options && typeof tab.options.onClose === 'function') {
+        try { tab.options.onClose(); } catch (e) { }
+      }
+    }
+  }
+  activeTabId = 'mail';
+  if (workTabs[0] && workTabs[0].panel) workTabs[0].panel.classList.add('is-active');
+  renderTabBar();
+}
+
+function setWorkTabTitle(id, title) {
+  var tab = getWorkTab(id);
+  if (!tab) return;
+  tab.title = title || '未命名';
+  var bar = $('#tabBar');
+  if (!bar) return;
+  var node = bar.querySelector('[data-tab-id="' + id + '"]');
+  if (node) {
+    node.title = tab.title;
+    var label = node.querySelector('.tab-title');
+    if (label) label.textContent = tab.title;
+  }
+}
+
+function setWorkTabKey(id, key) {
+  var tab = getWorkTab(id);
+  if (tab) tab.key = key || '';
+}
+
+function setWorkTabDirty(id, dirty) {
+  var tab = getWorkTab(id);
+  if (!tab || tab.dirty === !!dirty) return;
+  tab.dirty = !!dirty;
+  renderTabBar();
+}
+
+window.FnmailTabs = {
+  open: openWorkTab,
+  activate: activateWorkTab,
+  requestClose: requestCloseWorkTab,
+  close: closeWorkTab,
+  findByKey: findWorkTabByKey,
+  setTitle: setWorkTabTitle,
+  setKey: setWorkTabKey,
+  setDirty: setWorkTabDirty
+};
 
 /* ===================================================================== 启动 */
 
@@ -296,16 +544,20 @@ function submitSplash(event) {
 }
 
 function enterApp() {
+  initWorkTabs();
   return reload().then(function () {
     $('#splash').classList.add('hidden');
     $('#shell').classList.remove('hidden');
-    if (!state.boot.accounts.length) {
-      setView('accounts');
-      toast('还没有邮箱账号，请先添加一个账号', '');
-    } else {
+    if (state.boot.accounts.length) {
       var first = state.boot.accounts[0];
       state.target = { accountId: first.id, kind: 'inbox', folderId: null };
-      setView('mail');
+      renderMail();
+      activateWorkTab('mail');
+    } else {
+      state.target = { accountId: null, kind: 'inbox', folderId: null };
+      renderMail();
+      setView('accounts');
+      toast('还没有邮箱账号，请先添加一个账号', '');
     }
     startTimers();
   });
@@ -315,13 +567,14 @@ function reload() {
   return api('/api/bootstrap').then(function (data) {
     applyBoot(data);
     renderSidebar();
+    renderTabBar();
     return data;
   });
 }
 
 /* 定时刷新与「新邮件」检测共用同一份 bootstrap 数据。applyBoot 记下邮箱指纹，
-   refreshMailbox 靠指纹有没有变来决定要不要重绘：没变就什么都不做，避免在用户
-   阅读时无谓地重建侧栏和邮件列表。 */
+   refreshMailbox 靠指纹有没有变来决定要不要重绘。写信与预览现已独立为并行标签页，
+   后台静默更新列表不会打断其他标签页里的输入和光标。 */
 function applyBoot(data) {
   state.boot = data;
   state.mailSig = mailboxSignature(data);
@@ -348,12 +601,9 @@ function mailboxSignature(boot) {
   return parts.join('|');
 }
 
-/* 后台轮询：邮件一到就自动刷新侧栏未读与右侧列表，不必用户手动点一下。
-   force 用于写信关闭后的补刷：无论指纹有没有变都重绘一次。 */
 function refreshMailbox(options) {
   options = options || {};
   if (!state.boot || !state.token) return Promise.resolve();
-  if (deferRefreshWhileComposing()) return Promise.resolve();  // 写信期间不打断输入，关闭写信后再补刷
   var prevLatestId = state.mailLatestId;
   return api('/api/bootstrap').then(function (data) {
     var changed = mailboxSignature(data) !== state.mailSig;
@@ -361,35 +611,16 @@ function refreshMailbox(options) {
     applyBoot(data);
     if (!changed && !options.force) return;
     renderSidebar();
-    if (state.view === 'mail') loadMessages({ quiet: true });
+    renderTabBar();
+    if ($('#listBody')) loadMessages({ quiet: true });
     if (prevLatestId !== null && nextLatestId > prevLatestId) {
       notifyNewMail(prevLatestId);
     }
   }).catch(function () { });
 }
 
-/* 写信弹窗占了 90vw × 90vh，把邮件列表和侧栏整个盖住。这期间重建它们用户看不到，
-   却会和正文输入抢主线程，所以先记一笔待刷新，等写信关闭后再补刷一次。 */
-function composeOpen() {
-  return !!$('.modal.compose');
-}
-
-function deferRefreshWhileComposing() {
-  if (!composeOpen()) return false;
-  state.refreshPending = true;
-  return true;
-}
-
-function flushDeferredRefresh() {
-  if (!state.refreshPending || composeOpen()) return;
-  state.refreshPending = false;
-  refreshMailbox({ force: true });
-}
-
 function startTimers() {
   stopTimers();
-  // 10 秒一轮：新邮件到得比较快（收信间隔最小 60 秒），指纹没变时开销只有一次
-  // bootstrap 查询加一次字符串比较，没有必要轮询得太稀疏。
   state.refreshTimer = setInterval(refreshMailbox, 10000);
   state.syncTimer = setInterval(pollSync, 1800);
 }
@@ -413,7 +644,10 @@ function doLogout() {
     state.current = null;
     state.selection = {};
     state.allowImages = false;
+    detachBodyFrame();
+    $('#main').classList.remove('reading');
     closeAllModals();
+    resetAllWorkTabs();
     clearMailNotices();
     showSplash('login', '');
   });
@@ -479,8 +713,6 @@ function pollSync() {
   if (!busy.length) {
     if (state.lastBusy) {
       state.lastBusy = false;
-      if (deferRefreshWhileComposing()) return;
-      // 刚收完信：交给统一的刷新逻辑，顺带把「新邮件」提醒发出去。
       refreshMailbox().then(function () { renderAccountStatus(); });
     }
     return;
@@ -494,23 +726,19 @@ function pollSync() {
   });
 }
 
-/* ===================================================================== 视图切换 */
+/* ===================================================================== 视图切换（标签化） */
 
 function setView(view) {
-  state.view = view;
   closeSidebar();
-  $$('.view-btn').forEach(function (btn) {
-    btn.classList.toggle('is-active', btn.dataset.view === view);
-  });
-  $('#listPane').classList.remove('hidden');
-  $('#readPane').classList.remove('hidden');
-  $('#main').classList.remove('reading');
-  renderSidebar();
-  if (view === 'mail') renderMail();
-  else if (view === 'contacts') renderContacts();
-  else if (view === 'accounts') renderAccounts();
-  else if (view === 'logs') renderLogs();
-  else if (view === 'tools') renderTools();
+  if (view === 'mail') {
+    activateWorkTab('mail');
+    if (!$('#listBody')) renderMail();
+    return;
+  }
+  if (view === 'contacts') { openContactsTab(); return; }
+  if (view === 'accounts') { openAccountsTab(); return; }
+  if (view === 'logs') { openLogsTab(); return; }
+  if (view === 'tools') { openToolsTab(); return; }
 }
 
 /* ===================================================================== 侧栏 */
@@ -523,16 +751,17 @@ function toggleSidebar() { document.body.classList.toggle('side-open'); }
 
 function renderSidebar() {
   var side = $('#sidebar');
+  if (!side) return;
   if (!state.boot) { side.innerHTML = ''; return; }
+  var inMailTab = activeTabId === 'mail';
   var accounts = state.boot.accounts;
-  // 抽屉顶部的收起按钮，只在手机上显示。
   var html = '<div class="side-mobile-head">' +
     '<button class="btn small" data-act="close-side">✕ 收起目录</button></div>';
   html += '<div class="side-block">';
   html += '<div class="side-title">全部账号</div>';
   var unread = state.boot.unread || { per_account: {} };
   html += sideItem({
-    active: state.target.accountId === null && state.target.kind === 'inbox' && state.view === 'mail',
+    active: inMailTab && state.target.accountId === null && state.target.kind === 'inbox',
     icon: '📬', label: '聚合收件箱', count: unread.total || 0,
     attrs: 'data-kind="inbox"'
   });
@@ -541,7 +770,7 @@ function renderSidebar() {
   }
   accounts.forEach(function (account) {
     var count = (unread.per_account || {})[account.id] || 0;
-    html += '<div class="side-item' + (state.target.accountId === account.id && state.view === 'mail' ? ' is-active' : '') + '"' +
+    html += '<div class="side-item' + (inMailTab && state.target.accountId === account.id && state.target.folderId === null ? ' is-active' : '') + '"' +
       ' data-account="' + account.id + '" data-kind="inbox">' +
       '<span class="ico">✉️</span>' +
       '<span class="label" title="' + esc(account.email || account.name) + '">' + esc(account.name || account.email) + '</span>' +
@@ -550,12 +779,13 @@ function renderSidebar() {
   });
   html += '</div>';
 
-  if (state.view === 'mail' && state.target.accountId !== null) {
+  // 即使正在写信或预览附件，侧栏也始终展示当前账号的文件夹，点一下即可切回邮件标签页查阅。
+  if (state.target.accountId !== null) {
     var folders = (state.boot.folders || []).filter(function (f) { return f.account_id === state.target.accountId; });
     html += '<div class="side-block"><div class="side-title">文件夹</div>';
     folders.forEach(function (folder) {
       html += sideItem({
-        active: state.target.folderId === folder.id,
+        active: inMailTab && state.target.folderId === folder.id,
         icon: FOLDER_ICONS[folder.kind] || '📁',
         label: folder.name,
         count: folder.unread ? folder.unread : '',
@@ -564,7 +794,7 @@ function renderSidebar() {
     });
     html += '<div class="side-item" data-act="new-folder"><span class="ico">＋</span><span class="label">新建文件夹</span></div>';
     html += '</div>';
-  } else if (state.view === 'mail') {
+  } else {
     html += '<div class="side-block"><div class="side-title">文件夹</div>' +
       '<div class="hint" style="padding:6px 8px">选择一个账号查看其文件夹</div></div>';
   }
@@ -586,34 +816,38 @@ function sideItem(opt) {
     '</button>';
 }
 
+function switchToMailFolder() {
+  closeSidebar();
+  $('#main').classList.remove('reading');
+  activateWorkTab('mail');
+  renderMail();
+}
+
 function onSidebarClick(event) {
   var item = event.target.closest('[data-folder],[data-account],[data-act],[data-kind]');
   if (!item) return;
   if (item.dataset.act === 'close-side') { closeSidebar(); return; }
   if (item.dataset.act === 'new-folder') { promptNewFolder(); return; }
-  if (item.dataset.act === 'add-account') { setView('accounts'); openAccountModal(null); return; }
+  if (item.dataset.act === 'add-account') { closeSidebar(); openAccountModal(null); return; }
   if (item.dataset.act === 'goto-contacts') { setView('contacts'); return; }
   if (item.dataset.act === 'goto-tools') { setView('tools'); return; }
   if (item.dataset.act === 'notify-toggle') { toggleNotify(); return; }
   if (item.dataset.folder) {
     state.target = { accountId: Number(item.dataset.account), folderId: Number(item.dataset.folder), kind: null };
     state.page = 1; state.selection = {};
-    setView('mail');
+    switchToMailFolder();
     return;
   }
   if (item.dataset.account) {
     state.target = { accountId: Number(item.dataset.account), folderId: null, kind: item.dataset.kind || 'inbox' };
     state.page = 1; state.selection = {};
-    setView('mail');
+    switchToMailFolder();
     return;
   }
-  // 聚合收件箱：不限定账号，汇总所有账号收件箱中的邮件。
-  // 它只有 data-kind，没有 data-account，因此必须单独识别，
-  // 否则点击时匹配不到任何可点元素、看上去像“没反应”。
   if (item.dataset.kind) {
     state.target = { accountId: null, folderId: null, kind: item.dataset.kind };
     state.page = 1; state.selection = {};
-    setView('mail');
+    switchToMailFolder();
   }
 }
 
@@ -723,8 +957,12 @@ function showMailNotice(items, count) {
   card.addEventListener('click', function (event) {
     if (event.target.closest('.n-close')) { dismiss(); return; }
     dismiss();
-    if (state.view !== 'mail') setView('mail');
-    if (top) openMessage(top.id);
+    if (!top) return;
+    if (activeTabId !== 'mail') {
+      openMessageInTab(top.id, top.subject);
+    } else {
+      openMessage(top.id);
+    }
   });
 
   root.appendChild(card);
@@ -950,7 +1188,14 @@ function onListPaneClick(event) {
   if (target.closest('[data-act="empty-folder"]')) { promptEmptyFolder(); return; }
 
   var row = target.closest('.msg-row');
-  if (row) openMessage(Number(row.dataset.id));
+  if (row) {
+    var rowId = Number(row.dataset.id);
+    if (event.ctrlKey || event.metaKey) {
+      openMessageInTab(rowId);
+    } else {
+      openMessage(rowId);
+    }
+  }
 }
 
 function doSearch() {
@@ -1025,33 +1270,32 @@ function syncCurrent() {
 
 /* ===================================================================== 阅读 */
 
+function markMessageReadQuietly(msg, paneRoot) {
+  if (!msg || msg.is_read) return;
+  api('/api/messages/' + msg.id + '/read', { method: 'POST', body: { is_read: true } }).then(function () {
+    msg.is_read = 1;
+    if (state.list) {
+      state.list.items.forEach(function (m) { if (m.id === msg.id) m.is_read = 1; });
+      if ($('#listBody')) renderMessageList();
+    }
+    var toggle = $('[data-act="toggle-read"]', paneRoot || $('#readPane'));
+    if (toggle) toggle.textContent = '标记为未读';
+    if (state.boot) refreshUnreadLocal();
+  }).catch(function () { });
+}
+
 function openMessage(id) {
   api('/api/messages/' + id).then(function (data) {
     state.current = data.message;
     state.allowImages = false;
     renderReader();
     $('#main').classList.add('reading');
-    if (!data.message.is_read) {
-      api('/api/messages/' + id + '/read', { method: 'POST', body: { is_read: true } }).then(function () {
-        data.message.is_read = 1;
-        if (state.list) {
-          state.list.items.forEach(function (m) { if (m.id === id) m.is_read = 1; });
-          // 列表此时仍然可见，必须重绘，否则未读小圆点会一直留在原处。
-          renderMessageList();
-        }
-        var toggle = $('[data-act="toggle-read"]');
-        if (toggle) toggle.textContent = '标记为未读';
-        if (state.boot) refreshUnreadLocal();
-      }).catch(function () { });
-    }
+    markMessageReadQuietly(data.message, $('#readPane'));
   }).catch(function (err) { toast(err.message, 'err'); });
 }
 
 function refreshUnreadLocal() { reload().catch(function () { }); }
 
-// 正文 iframe 全生命周期只创建一次：只改 src，绝不从文档里摘除。
-// 原因：Chrome 对被移出文档的 iframe 不会立刻回收其 document，反复打开邮件会累积
-// 几十个文档，最终拖慢整个浏览器（实测连续打开 60 封后 frame 由 4 涨到 124）。
 function ensureBodyFrame(url) {
   var holder = $('#readPane .read-body');
   if (!holder) return null;
@@ -1067,7 +1311,6 @@ function ensureBodyFrame(url) {
   return frame;
 }
 
-// 离开阅读区时释放正文，避免隐藏的 iframe 继续占用已加载的整篇邮件。
 function detachBodyFrame() {
   var frame = state.bodyFrame;
   state.bodyFrame = null;
@@ -1076,21 +1319,21 @@ function detachBodyFrame() {
   if (frame.parentNode) frame.parentNode.removeChild(frame);
 }
 
-function renderReader() {
-  var msg = state.current;
-  var pane = $('#readPane');
-  if (!msg) { detachBodyFrame(); pane.innerHTML = ''; return; }
+function buildReaderHeadHtml(msg, standalone) {
   var mt = encodeURIComponent(msg.media_token || '');
-  var bodyUrl = '/api/messages/' + msg.id + '/body?images=' + (state.allowImages ? 1 : 0) + '&_mt=' + mt;
   var toList = msg.to || [], ccList = msg.cc || [], bccList = msg.bcc || [];
-  // 群发邮件下收件人可达成百上千条，默认只占一行，其余内容折叠，需要时再展开。
   var rcpCount = toList.length + ccList.length + bccList.length;
   var rcpLines = '<div class="rcp-line" title="' + esc(addrList(toList)) + '">收件人：' + esc(addrList(toList) || '—') + '</div>' +
     (ccList.length ? '<div class="rcp-line" title="' + esc(addrList(ccList)) + '">抄送：' + esc(addrList(ccList)) + '</div>' : '') +
     (bccList.length ? '<div class="rcp-line" title="' + esc(addrList(bccList)) + '">密送：' + esc(addrList(bccList)) + '</div>' : '');
+  var topNavBtn = standalone
+    ? '<button class="btn small ghost" data-act="close-read">✕ 关闭标签</button>'
+    : '<button class="btn small" data-act="close-read">← 返回</button>';
   var html = '' +
     '<div class="read-head">' +
-    '  <button class="btn small" data-act="close-read">← 返回</button>' +
+    '  <div style="display:flex;align-items:center;gap:8px">' + topNavBtn +
+    (!standalone ? '<button class="btn small" data-act="open-in-tab" title="固定到新标签页，互不干扰对照阅读">新标签打开</button>' : '') +
+    '  </div>' +
     '  <div class="read-subject">' + esc(msg.subject || '(无主题)') + '</div>' +
     '  <div class="read-meta">' +
     '    <div class="meta-top">' +
@@ -1128,14 +1371,104 @@ function renderReader() {
           '<span class="muted">' + esc(fmtSize(a.size)) + '</span></button>';
       }).join('') + '</div></div>';
   }
-  // 正文容器（含 iframe）常驻，只替换它之前的部分，iframe 因此始终留在文档中。
+  return html;
+}
+
+function renderReader() {
+  var msg = state.current;
+  var pane = $('#readPane');
+  if (!pane) return;
+  if (!msg) { detachBodyFrame(); pane.innerHTML = ''; return; }
+  var mt = encodeURIComponent(msg.media_token || '');
+  var bodyUrl = '/api/messages/' + msg.id + '/body?images=' + (state.allowImages ? 1 : 0) + '&_mt=' + mt;
   var head = $('#readHead');
   if (!head) {
     pane.innerHTML = '<div id="readHead"></div><div class="read-body"></div>';
     head = $('#readHead');
   }
-  head.innerHTML = html;
+  head.innerHTML = buildReaderHeadHtml(msg, false);
+  if (state.allowImages) {
+    var b = $('.read-banner', pane);
+    if (b) b.remove();
+  }
   ensureBodyFrame(bodyUrl);
+}
+
+function openMessageInTab(id, subjectHint) {
+  var key = 'mail-read:' + id;
+  var existing = findWorkTabByKey(key);
+  if (existing) {
+    activateWorkTab(existing.id);
+    return;
+  }
+  var tabFrame = null;
+  var tabCtx = { msg: null, allowImages: false };
+  var opened = openWorkTab({
+    key: key,
+    icon: '✉️',
+    title: subjectHint || '加载邮件…',
+    cls: 'reader-tab',
+    html: '<div class="reader-tab-head" style="display:contents"><div class="empty">正在读取邮件…</div></div><div class="read-body"></div>',
+    onClose: function () {
+      if (tabFrame) {
+        try { tabFrame.setAttribute('src', 'about:blank'); } catch (e) { }
+        if (tabFrame.parentNode) tabFrame.parentNode.removeChild(tabFrame);
+        tabFrame = null;
+      }
+    }
+  });
+  var panel = opened.panel;
+  var tabId = opened.id;
+
+  function ensureTabFrame(url) {
+    var holder = $('.read-body', panel);
+    if (!holder) return null;
+    if (!tabFrame) {
+      tabFrame = document.createElement('iframe');
+      tabFrame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+    }
+    if (tabFrame.parentNode !== holder) holder.appendChild(tabFrame);
+    if (tabFrame.getAttribute('src') !== url) tabFrame.setAttribute('src', url);
+    return tabFrame;
+  }
+
+  function renderTabReader() {
+    var msg = tabCtx.msg;
+    if (!msg) return;
+    var mt = encodeURIComponent(msg.media_token || '');
+    var url = '/api/messages/' + msg.id + '/body?images=' + (tabCtx.allowImages ? 1 : 0) + '&_mt=' + mt;
+    var headBox = $('.reader-tab-head', panel);
+    if (headBox) headBox.innerHTML = buildReaderHeadHtml(msg, true);
+    if (tabCtx.allowImages) {
+      var banner = $('.read-banner', panel);
+      if (banner) banner.remove();
+    }
+    ensureTabFrame(url);
+  }
+
+  panel.addEventListener('click', function (event) {
+    var btn = event.target.closest('[data-act]');
+    if (!btn) return;
+    dispatchReaderAction(btn.dataset.act, btn, {
+      msg: tabCtx.msg,
+      paneEl: panel,
+      setAllowImages: function () { tabCtx.allowImages = true; },
+      ensureFrame: ensureTabFrame,
+      rerender: renderTabReader,
+      closeReader: function () { closeWorkTab(tabId); }
+    });
+  });
+
+  api('/api/messages/' + id).then(function (data) {
+    if (!getWorkTab(tabId)) return;
+    tabCtx.msg = data.message;
+    setWorkTabTitle(tabId, data.message.subject || '(无主题)');
+    renderTabReader();
+    markMessageReadQuietly(data.message, panel);
+  }).catch(function (err) {
+    var headBox = $('.reader-tab-head', panel);
+    if (headBox) headBox.innerHTML = '<div class="empty">读取失败：' + esc(err.message) + '</div>';
+  });
 }
 
 function replyTargetText(msg) {
@@ -1184,45 +1517,48 @@ function buildReplyAllTargets(msg) {
   return { to: toOut.join(', '), cc: ccOut.join(', ') };
 }
 
-function onReaderClick(event) {
-  var btn = event.target.closest('[data-act]');
-  if (!btn) return;
-  var act = btn.dataset.act;
-  var msg = state.current;
-  if (act === 'close-read') { detachBodyFrame(); $('#main').classList.remove('reading'); state.current = null; return; }
+function dispatchReaderAction(act, btn, rctx) {
+  var msg = rctx.msg;
+  if (act === 'close-read') { rctx.closeReader(); return; }
   if (!msg) return;
+  if (act === 'open-in-tab') {
+    openMessageInTab(msg.id, msg.subject);
+    return;
+  }
   var mt = encodeURIComponent(msg.media_token || '');
   if (act === 'attach-menu') {
     openAttachmentMenu(msg, Number(btn.dataset.index), btn.dataset.name);
     return;
   }
   if (act === 'toggle-recipients') {
-    // 直接切换样式类，避免重绘整个阅读区（重绘会重新加载正文 iframe）。
-    var meta = $('.read-meta');
+    var meta = $('.read-meta', rctx.paneEl);
     if (!meta) return;
     var expanded = meta.classList.toggle('is-expanded');
     btn.textContent = expanded ? '收件人详情 ▴' : '收件人详情 ▾';
     return;
   }
   if (act === 'show-images') {
-    state.allowImages = true;
-    ensureBodyFrame('/api/messages/' + msg.id + '/body?images=1&_mt=' + mt);
-    var banner = $('.read-banner'); if (banner) banner.remove();
+    rctx.setAllowImages();
+    rctx.ensureFrame('/api/messages/' + msg.id + '/body?images=1&_mt=' + mt);
+    var banner = $('.read-banner', rctx.paneEl);
+    if (banner) banner.remove();
     return;
   }
   if (act === 'toggle-star') {
     api('/api/messages/' + msg.id + '/star', { method: 'POST', body: { is_starred: !msg.is_starred } }).then(function () {
       msg.is_starred = msg.is_starred ? 0 : 1;
-      renderReader();
-      loadMessages();
+      if (state.current && state.current.id === msg.id) state.current.is_starred = msg.is_starred;
+      rctx.rerender();
+      if ($('#listBody')) loadMessages({ quiet: true });
     }).catch(function (err) { toast(err.message, 'err'); });
     return;
   }
   if (act === 'toggle-read') {
     api('/api/messages/' + msg.id + '/read', { method: 'POST', body: { is_read: !msg.is_read } }).then(function () {
       msg.is_read = msg.is_read ? 0 : 1;
-      renderReader();
-      loadMessages();
+      if (state.current && state.current.id === msg.id) state.current.is_read = msg.is_read;
+      rctx.rerender();
+      if ($('#listBody')) loadMessages({ quiet: true });
       reload().catch(function () { });
     }).catch(function (err) { toast(err.message, 'err'); });
     return;
@@ -1231,9 +1567,8 @@ function onReaderClick(event) {
     openFolderPicker(function (folderId) {
       api('/api/messages/' + msg.id + '/move', { method: 'POST', body: { folder_id: folderId } }).then(function () {
         toast('已移动', 'ok');
-        $('#main').classList.remove('reading');
-        state.current = null;
-        loadMessages();
+        rctx.closeReader();
+        if ($('#listBody')) loadMessages();
         reload().catch(function () { });
       }).catch(function (err) { toast(err.message, 'err'); });
     }, msg.account_id);
@@ -1245,20 +1580,16 @@ function onReaderClick(event) {
       confirmBox('彻底删除邮件', '确定要彻底删除这封邮件吗？本地 .eml 归档文件将永久删除且不可恢复。', function () {
         api('/api/messages/' + msg.id + '/delete?purge=1', { method: 'POST' }).then(function () {
           toast('已彻底删除', 'ok');
-          detachBodyFrame();
-          $('#main').classList.remove('reading');
-          state.current = null;
-          loadMessages();
+          rctx.closeReader();
+          if ($('#listBody')) loadMessages();
           reload().catch(function () { });
         }).catch(function (err) { toast(err.message, 'err'); });
       });
     } else {
       api('/api/messages/' + msg.id + '/delete', { method: 'POST' }).then(function () {
         toast('已移入「已删除」', 'ok');
-        detachBodyFrame();
-        $('#main').classList.remove('reading');
-        state.current = null;
-        loadMessages();
+        rctx.closeReader();
+        if ($('#listBody')) loadMessages();
         reload().catch(function () { });
       }).catch(function (err) { toast(err.message, 'err'); });
     }
@@ -1307,8 +1638,24 @@ function onReaderClick(event) {
         attachments: refAttachments
       });
     }
-    return;
   }
+}
+
+function onReaderClick(event) {
+  var btn = event.target.closest('[data-act]');
+  if (!btn) return;
+  dispatchReaderAction(btn.dataset.act, btn, {
+    msg: state.current,
+    paneEl: $('#readPane'),
+    setAllowImages: function () { state.allowImages = true; },
+    ensureFrame: ensureBodyFrame,
+    rerender: renderReader,
+    closeReader: function () {
+      detachBodyFrame();
+      $('#main').classList.remove('reading');
+      state.current = null;
+    }
+  });
 }
 
 /* ===================================================================== 附件操作 */
@@ -1519,123 +1866,177 @@ function stripSignatureFromHtml(editor) {
   return clone.innerHTML.trim();
 }
 
+function confirmComposeExit(onSaveAndClose, onDiscard) {
+  openModal(
+    modalHeader('未保存的邮件') +
+    '<div class="modal-body">当前写信标签页中有尚未保存的内容，请选择处理方式：</div>' +
+    '<div class="modal-foot">' +
+    '  <button class="btn primary" data-cmp-exit="save">保存草稿并关闭</button>' +
+    '  <button class="btn danger" data-cmp-exit="discard">不保存直接关闭</button>' +
+    '  <div class="spacer"></div>' +
+    '  <button class="btn ghost" data-act="close-modal">继续编辑</button>' +
+    '</div>',
+    {
+      onMount: function (wrapper) {
+        wrapper.addEventListener('click', function (event) {
+          var pick = event.target.closest('[data-cmp-exit]');
+          if (!pick) return;
+          closeModal();
+          if (pick.dataset.cmpExit === 'save') onSaveAndClose();
+          else if (pick.dataset.cmpExit === 'discard') onDiscard();
+        });
+      }
+    }
+  );
+}
+
 function openCompose(opts) {
   opts = opts || {};
   var accounts = (state.boot && state.boot.accounts) || [];
   if (!accounts.length) { toast('请先添加邮箱账号', 'err'); setView('accounts'); return; }
+
+  if (opts.draftId) {
+    var existingDraftTab = findWorkTabByKey('compose-draft:' + opts.draftId);
+    if (existingDraftTab) {
+      activateWorkTab(existingDraftTab.id);
+      return;
+    }
+  }
+
   var accountId = opts.accountId || state.target.accountId || accounts[0].id;
   if (!accounts.some(function (a) { return a.id === accountId; })) accountId = accounts[0].id;
   var compose = {
     accountId: accountId,
     draftId: opts.draftId || null,
     attachments: (opts.attachments || []).slice(),
-    // 转发来的附件要逐个从归档里读出来，读完之前不允许发送，否则会发出空附件。
     pendingAttach: [],
     inReplyTo: opts.inReplyTo || '',
     references: opts.references || ''
   };
-  state.compose = compose;
 
   function accountSignature(accId) {
     return (accounts.filter(function (a) { return a.id === Number(accId); })[0] || {}).signature || '';
   }
 
+  function composeTitleFor(subj) {
+    var s = String(subj || '').trim();
+    if (s) return '写信：' + s;
+    return compose.draftId ? '编辑草稿' : '写邮件';
+  }
+
   var signature = accountSignature(accountId);
   var initialHtml = opts.html || (opts.text ? esc(opts.text).replace(/\r?\n/g, '<br>') : '');
   var checkDirtyFn = null;
+  var saveAndCloseFn = null;
 
-  openModal(modalHeader('写邮件') +
-    '<div class="modal-body compose-body">' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>发件账号</label><select id="cmpAccount">' +
-    accounts.map(function (a) {
-      return '<option value="' + a.id + '"' + (a.id === accountId ? ' selected' : '') + '>' +
-        esc(a.email || a.name) + (a.display_name ? '（' + esc(a.display_name) + '）' : '') + '</option>';
-    }).join('') + '</select></div>' +
-    '    <div class="field" style="flex:0 0 auto;align-self:flex-end">' +
-    '      <button class="btn small" data-cmp="pick-contact">从通讯录选择</button></div>' +
-    '  </div>' +
-    '  <div class="field"><label>收件人</label>' +
-    '<textarea id="cmpTo" class="addr-box" rows="1" spellcheck="false" placeholder="输入姓名或邮箱，多人用逗号分隔">' +
-    esc(opts.to || '') + '</textarea></div>' +
-    '  <div class="field">' +
-    '    <a href="javascript:void(0)" data-cmp="toggle-cc" id="cmpToggle">显示抄送 / 密送</a>' +
-    '    <div id="cmpCcWrap" style="display:none;margin-top:8px">' +
-    '      <div class="field"><label>抄送</label><input id="cmpCc" type="text" value="' + esc(opts.cc || '') + '"></div>' +
-    '      <div class="field"><label>密送</label><input id="cmpBcc" type="text" value="' + esc(opts.bcc || '') + '"></div>' +
-    '    </div>' +
-    '  </div>' +
-    '  <div class="field"><label>主题</label><input id="cmpSubject" type="text" value="' + esc(opts.subject || '') + '"></div>' +
-    '  <div class="field field-editor"><label>正文</label>' +
-    '    <div class="editor-toolbar">' +
-    '      <button data-cmd="bold" title="加粗"><b>B</b></button>' +
-    '      <button data-cmd="italic" title="斜体"><i>I</i></button>' +
-    '      <button data-cmd="underline" title="下划线"><u>U</u></button>' +
-    '      <span class="tb-sep"></span>' +
-    '      <select class="tb-select" data-style="fontName" title="字体">' +
-    '        <option value="">字体</option>' +
-    '        <option value="Microsoft YaHei">微软雅黑</option>' +
-    '        <option value="SimSun">宋体</option>' +
-    '        <option value="SimHei">黑体</option>' +
-    '        <option value="KaiTi">楷体</option>' +
-    '        <option value="FangSong">仿宋</option>' +
-    '        <option value="Arial">Arial</option>' +
-    '        <option value="Times New Roman">Times New Roman</option>' +
-    '        <option value="Courier New">Courier New</option>' +
-    '      </select>' +
-    '      <select class="tb-select" data-style="fontSize" title="字号（像素）">' +
-    '        <option value="">字号</option>' +
-    '        <option value="12">12</option>' +
-    '        <option value="14">14</option>' +
-    '        <option value="16">16</option>' +
-    '        <option value="18">18</option>' +
-    '        <option value="20">20</option>' +
-    '        <option value="24">24</option>' +
-    '        <option value="32">32</option>' +
-    '      </select>' +
-    '      <label class="tb-color" title="文字颜色">字色' +
-    '        <input type="color" data-style="foreColor" value="#d93025"></label>' +
-    '      <label class="tb-color" title="文字底色 / 高亮">底色' +
-    '        <input type="color" data-style="backColor" value="#fff3a3"></label>' +
-    '      <span class="tb-sep"></span>' +
-    '      <button data-cmd="insertUnorderedList" title="项目符号">• 列表</button>' +
-    '      <button data-cmd="insertOrderedList" title="编号列表">1. 列表</button>' +
-    '      <button data-cmd="createLink" title="插入链接">链接</button>' +
-    '      <span class="tb-sep"></span>' +
-    '      <button data-tbl-toggle="1" title="插入表格 / 表格设置">▦ 表格</button>' +
-    '      <button data-cmd="removeFormat" title="清除格式">清格式</button>' +
-    '      <div class="tbl-panel hidden" id="cmpTblPanel"></div>' +
-    '    </div>' +
-    '    <div class="editor" id="cmpBody" contenteditable="true" data-placeholder="在此输入邮件正文…"></div>' +
-    '  </div>' +
-    '  <div class="field"><label>附件</label>' +
-    '    <input id="cmpFile" type="file" multiple>' +
-    '    <div class="hint">也可以直接把文件拖到本窗口任意位置添加</div>' +
-    '    <div class="chips" id="cmpAttachChips"></div>' +
-    '  </div>' +
-    '</div>' +
-    '<div class="modal-foot">' +
-    '  <button class="btn primary" data-cmp="send">发送</button>' +
-    '  <button class="btn" data-cmp="save-draft">保存草稿</button>' +
-    '  <div class="spacer"></div>' +
-    '  <span class="hint" id="cmpStatus"></span>' +
-    '  <button class="btn ghost" data-act="close-modal">取消</button>' +
-    '</div>', {
-    wide: true,
-    cls: 'compose',
+  var opened = openWorkTab({
+    key: compose.draftId ? ('compose-draft:' + compose.draftId) : '',
+    icon: '✏️',
+    title: composeTitleFor(opts.subject),
+    cls: 'compose-tab',
+    html:
+      '<div class="work-page-head">' +
+      '  <h3 data-cmp-el="headTitle">' + esc(composeTitleFor(opts.subject)) + '</h3>' +
+      '  <div class="spacer"></div>' +
+      '  <button class="btn small primary" data-cmp="send">发送</button>' +
+      '  <button class="btn small" data-cmp="save-draft">保存草稿</button>' +
+      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+      '</div>' +
+      '<div class="compose-body">' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>发件账号</label><select data-cmp-el="account">' +
+      accounts.map(function (a) {
+        return '<option value="' + a.id + '"' + (a.id === accountId ? ' selected' : '') + '>' +
+          esc(a.email || a.name) + (a.display_name ? '（' + esc(a.display_name) + '）' : '') + '</option>';
+      }).join('') + '</select></div>' +
+      '    <div class="field" style="flex:0 0 auto;align-self:flex-end">' +
+      '      <button class="btn small" data-cmp="pick-contact">从通讯录选择</button></div>' +
+      '  </div>' +
+      '  <div class="field"><label>收件人</label>' +
+      '<textarea data-cmp-el="to" class="addr-box" rows="1" spellcheck="false" placeholder="输入姓名或邮箱，多人用逗号分隔">' +
+      esc(opts.to || '') + '</textarea></div>' +
+      '  <div class="field">' +
+      '    <a href="javascript:void(0)" data-cmp="toggle-cc">显示抄送 / 密送</a>' +
+      '    <div data-cmp-el="ccWrap" style="display:none;margin-top:8px">' +
+      '      <div class="field"><label>抄送</label><input data-cmp-el="cc" type="text" value="' + esc(opts.cc || '') + '"></div>' +
+      '      <div class="field"><label>密送</label><input data-cmp-el="bcc" type="text" value="' + esc(opts.bcc || '') + '"></div>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div class="field"><label>主题</label><input data-cmp-el="subject" type="text" value="' + esc(opts.subject || '') + '"></div>' +
+      '  <div class="field field-editor"><label>正文</label>' +
+      '    <div class="editor-toolbar">' +
+      '      <button data-cmd="bold" title="加粗"><b>B</b></button>' +
+      '      <button data-cmd="italic" title="斜体"><i>I</i></button>' +
+      '      <button data-cmd="underline" title="下划线"><u>U</u></button>' +
+      '      <span class="tb-sep"></span>' +
+      '      <select class="tb-select" data-style="fontName" title="字体">' +
+      '        <option value="">字体</option>' +
+      '        <option value="Microsoft YaHei">微软雅黑</option>' +
+      '        <option value="SimSun">宋体</option>' +
+      '        <option value="SimHei">黑体</option>' +
+      '        <option value="KaiTi">楷体</option>' +
+      '        <option value="FangSong">仿宋</option>' +
+      '        <option value="Arial">Arial</option>' +
+      '        <option value="Times New Roman">Times New Roman</option>' +
+      '        <option value="Courier New">Courier New</option>' +
+      '      </select>' +
+      '      <select class="tb-select" data-style="fontSize" title="字号（像素）">' +
+      '        <option value="">字号</option>' +
+      '        <option value="12">12</option>' +
+      '        <option value="14">14</option>' +
+      '        <option value="16">16</option>' +
+      '        <option value="18">18</option>' +
+      '        <option value="20">20</option>' +
+      '        <option value="24">24</option>' +
+      '        <option value="32">32</option>' +
+      '      </select>' +
+      '      <label class="tb-color" title="文字颜色">字色' +
+      '        <input type="color" data-style="foreColor" value="#d93025"></label>' +
+      '      <label class="tb-color" title="文字底色 / 高亮">底色' +
+      '        <input type="color" data-style="backColor" value="#fff3a3"></label>' +
+      '      <span class="tb-sep"></span>' +
+      '      <button data-cmd="insertUnorderedList" title="项目符号">• 列表</button>' +
+      '      <button data-cmd="insertOrderedList" title="编号列表">1. 列表</button>' +
+      '      <button data-cmd="createLink" title="插入链接">链接</button>' +
+      '      <span class="tb-sep"></span>' +
+      '      <button data-tbl-toggle="1" title="插入表格 / 表格设置">▦ 表格</button>' +
+      '      <button data-cmd="removeFormat" title="清除格式">清格式</button>' +
+      '      <div class="tbl-panel hidden" data-cmp-el="tblPanel"></div>' +
+      '    </div>' +
+      '    <div class="editor" data-cmp-el="body" contenteditable="true" data-placeholder="在此输入邮件正文…"></div>' +
+      '  </div>' +
+      '  <div class="field"><label>附件</label>' +
+      '    <input data-cmp-el="file" type="file" multiple>' +
+      '    <div class="hint">也可以直接把文件拖到本标签页任意位置添加</div>' +
+      '    <div class="chips" data-cmp-el="attachChips"></div>' +
+      '  </div>' +
+      '</div>' +
+      '<div class="work-page-foot">' +
+      '  <button class="btn primary" data-cmp="send">发送</button>' +
+      '  <button class="btn" data-cmp="save-draft">保存草稿</button>' +
+      '  <div class="spacer"></div>' +
+      '  <span class="hint" data-cmp-el="status"></span>' +
+      '  <button class="btn ghost" data-tab-close-self="1">关闭标签</button>' +
+      '</div>',
     beforeClose: function (proceed) {
       if (checkDirtyFn && checkDirtyFn()) {
-        confirmBox('放弃编辑', '当前邮件有未保存的修改，确定要放弃并关闭写信窗口吗？', function () {
-          state.compose = null;
-          proceed();
-        });
+        confirmComposeExit(
+          function () { if (saveAndCloseFn) saveAndCloseFn(proceed); },
+          proceed
+        );
         return false;
       }
-      state.compose = null;
       return true;
     },
-    onMount: function (wrapper) {
-      var editor = $('#cmpBody', wrapper);
+    onMount: function (wrapper, tabId) {
+      function cmpEl(name) { return $('[data-cmp-el="' + name + '"]', wrapper); }
+      var editor = cmpEl('body');
+      var subjectInput = cmpEl('subject');
+      var headTitle = cmpEl('headTitle');
+      var addrBox = cmpEl('to');
+      var ccBox = cmpEl('cc');
+      var bccBox = cmpEl('bcc');
+
       var sigBlock = signatureHtml(signature);
       var body = initialHtml || '';
       if (!opts.draftId) {
@@ -1647,10 +2048,61 @@ function openCompose(opts) {
       }
       editor.innerHTML = body;
 
-      // --- 正文富文本：光标位置、字体 / 字号 / 颜色 / 底色、表格 ---
       var caretRange = null;
       var toolbar = $('.editor-toolbar', wrapper);
-      var tblPanel = $('#cmpTblPanel', wrapper);
+      var tblPanel = cmpEl('tblPanel');
+      var initialSnapshot = '';
+
+      function snapshotCompose() {
+        return JSON.stringify({
+          to: (addrBox && addrBox.value.trim()) || '',
+          cc: (ccBox && ccBox.value.trim()) || '',
+          bcc: (bccBox && bccBox.value.trim()) || '',
+          subject: (subjectInput && subjectInput.value.trim()) || '',
+          body: stripSignatureFromHtml(editor),
+          attach: (compose.attachments || []).map(function (a) {
+            return (a.ref_message_id || '') + ':' + (a.part_index !== undefined ? a.part_index : '') + ':' + (a.filename || '') + ':' + (a.size || 0);
+          })
+        });
+      }
+
+      function syncDirtyState() {
+        if (!initialSnapshot) return;
+        setWorkTabDirty(tabId, snapshotCompose() !== initialSnapshot);
+      }
+
+      function syncSubjectTitle() {
+        var nextTitle = composeTitleFor(subjectInput ? subjectInput.value : '');
+        setWorkTabTitle(tabId, nextTitle);
+        if (headTitle) headTitle.textContent = nextTitle;
+      }
+
+      function renderAttachChips() {
+        var chips = cmpEl('attachChips');
+        if (!chips) return;
+        var pending = (compose.pendingAttach || []).map(function (name) {
+          return '<span class="chip pending">' + esc(name) + ' <span class="muted">准备中…</span></span>';
+        }).join('');
+        chips.innerHTML = compose.attachments.map(function (item, index) {
+          return '<span class="chip">' + esc(item.filename) + ' <span class="muted">' + esc(fmtSize(item.size)) + '</span>' +
+            '<button type="button" data-rm-attach="' + index + '">×</button></span>';
+        }).join('') + pending;
+        $$('[data-rm-attach]', chips).forEach(function (btn) {
+          btn.onclick = function () {
+            compose.attachments.splice(Number(btn.dataset.rmAttach), 1);
+            renderAttachChips();
+            syncDirtyState();
+          };
+        });
+      }
+
+      function appendRecipients(list) {
+        if (!addrBox) return;
+        var parts = parseAddressInput(addrBox.value).concat(list);
+        addrBox.value = parts.join(', ');
+        autoGrowAddrBox(addrBox);
+        syncDirtyState();
+      }
 
       function rememberCaret() {
         var saved = captureEditorRange(editor);
@@ -1662,12 +2114,10 @@ function openCompose(opts) {
       }
       editor.addEventListener('keyup', rememberCaret);
       editor.addEventListener('mouseup', rememberCaret);
-      editor.addEventListener('input', rememberCaret);
+      editor.addEventListener('input', function () { rememberCaret(); syncDirtyState(); });
       editor.addEventListener('blur', rememberCaret);
-      // Excel / Word 粘进来的表格带着一堆私有样式，先清理再插入，后续才改得动框线和底色。
-      editor.addEventListener('paste', function (event) { handleEditorPaste(event, editor); });
+      editor.addEventListener('paste', function (event) { handleEditorPaste(event, editor); syncDirtyState(); });
 
-      // 点工具栏按钮时不要把焦点抢走，否则正文里的光标位置会丢。
       toolbar.addEventListener('mousedown', function (event) {
         if (event.target.closest('button')) event.preventDefault();
       });
@@ -1683,6 +2133,7 @@ function openCompose(opts) {
         var ok = applyTableAction(editor, editorTableContext(editor, caretRange), act, tblPanel);
         if (ok) {
           rememberCaret();
+          syncDirtyState();
         } else {
           toast('请先把光标放进表格，再调整行 / 列、框线或底色', 'err');
         }
@@ -1691,6 +2142,7 @@ function openCompose(opts) {
         var applyStyle = function () {
           applyEditorStyle(editor, caretRange, ctl.dataset.style, ctl.value);
           rememberCaret();
+          syncDirtyState();
           if (ctl.tagName === 'SELECT') ctl.selectedIndex = 0;
         };
         ctl.addEventListener('change', applyStyle);
@@ -1700,6 +2152,7 @@ function openCompose(opts) {
         tblPanel.classList.add('hidden');
         insertEditorTable(editor, caretRange, rows, cols);
         rememberCaret();
+        syncDirtyState();
       });
 
       wrapper.addEventListener('click', function (event) {
@@ -1714,21 +2167,28 @@ function openCompose(opts) {
           } else {
             document.execCommand(cmd, false, null);
           }
+          syncDirtyState();
           return;
         }
         var action = event.target.closest('[data-cmp]');
         if (!action) return;
         var act = action.dataset.cmp;
         if (act === 'toggle-cc') {
-          var wrap = $('#cmpCcWrap', wrapper);
-          wrap.style.display = wrap.style.display === 'none' ? '' : 'none';
+          var wrap = cmpEl('ccWrap');
+          if (wrap) wrap.style.display = wrap.style.display === 'none' ? '' : 'none';
           return;
         }
         if (act === 'pick-contact') { openContactPicker(function (list) { appendRecipients(list); }); return; }
-        if (act === 'send') { sendCompose(false); return; }
-        if (act === 'save-draft') { sendCompose(true); return; }
+        if (act === 'send') { sendComposeTab(wrapper, compose, tabId, false); return; }
+        if (act === 'save-draft') {
+          sendComposeTab(wrapper, compose, tabId, true, function () {
+            initialSnapshot = snapshotCompose();
+            setWorkTabDirty(tabId, false);
+            syncSubjectTitle();
+          });
+        }
       });
-      // 选文件与拖拽共用同一段读取逻辑，保证两条路径下的附件结构完全一致。
+
       function addComposeFiles(files, autoSubject) {
         var list = Array.prototype.slice.call(files || []);
         if (!list.length) return;
@@ -1743,24 +2203,21 @@ function openCompose(opts) {
               data: dataUrl.indexOf(',') >= 0 ? dataUrl.split(',')[1] : dataUrl
             });
             renderAttachChips();
+            syncDirtyState();
           };
           reader.readAsDataURL(file);
         });
-        // 拖文件进来时顺手把主题补成文件名，省得再手敲一遍；
-        // 已经写过主题就不覆盖用户的内容。
-        if (autoSubject) {
-          var subject = $('#cmpSubject', wrapper);
-          if (subject && !subject.value.trim()) subject.value = list[0].name;
+        if (autoSubject && subjectInput && !subjectInput.value.trim()) {
+          subjectInput.value = list[0].name;
+          syncSubjectTitle();
         }
       }
 
-      $('#cmpFile', wrapper).addEventListener('change', function (event) {
+      cmpEl('file').addEventListener('change', function (event) {
         addComposeFiles(event.target.files, false);
         event.target.value = '';
       });
 
-      // 直接把文件拖进写信窗口即可添加附件。只处理“拖的是文件”的情况，
-      // 避免影响正文里拖选文字、拖拽图片等正常编辑操作。
       function dragHasFiles(event) {
         var dt = event.dataTransfer;
         if (!dt) return false;
@@ -1781,7 +2238,6 @@ function openCompose(opts) {
         event.dataTransfer.dropEffect = 'copy';
       });
       wrapper.addEventListener('dragleave', function (event) {
-        // 移到子元素上也会触发 dragleave，只有真正离开窗口才取消高亮。
         if (wrapper.contains(event.relatedTarget)) return;
         wrapper.classList.remove('drag-over');
       });
@@ -1791,14 +2247,15 @@ function openCompose(opts) {
         wrapper.classList.remove('drag-over');
         addComposeFiles(event.dataTransfer.files, true);
       });
-      $('#cmpAccount', wrapper).addEventListener('change', function () {
+
+      cmpEl('account').addEventListener('change', function () {
         compose.accountId = Number(this.value);
         var nextSig = signatureHtml(accountSignature(compose.accountId));
         var existingSig = editor.querySelector('[data-fnmail-sig]');
         if (existingSig) {
           if (nextSig) existingSig.outerHTML = nextSig;
           else existingSig.remove();
-        } else if (nextSig && !opts.draftId) {
+        } else if (nextSig && !compose.draftId) {
           var holder = document.createElement('div');
           holder.innerHTML = nextSig;
           var sigEl = holder.firstElementChild;
@@ -1810,69 +2267,43 @@ function openCompose(opts) {
           }
         }
       });
-      // 收件人 / 抄送 / 密送都支持输入即从通讯录联想，首次打开时预取一次联系人。
-      ['#cmpTo', '#cmpCc', '#cmpBcc'].forEach(function (sel) {
-        var box = $(sel, wrapper);
-        if (box) attachContactSuggest(box);
+
+      [addrBox, ccBox, bccBox].forEach(function (box) {
+        if (box) {
+          attachContactSuggest(box);
+          box.addEventListener('input', syncDirtyState);
+        }
       });
+      if (subjectInput) {
+        subjectInput.addEventListener('input', function () {
+          syncSubjectTitle();
+          syncDirtyState();
+        });
+      }
       loadSuggestContacts();
-      // 收件人框 1 行起步，随收件人增多自动长高（最多 5 行），把下方的正文区往下挤。
-      var addrBox = $('#cmpTo', wrapper);
       addrBox.addEventListener('input', function () { autoGrowAddrBox(addrBox); });
       autoGrowAddrBox(addrBox);
 
-      // 草稿或回复全部带有抄送 / 密送时默认展开对应输入栏，避免被折叠隐藏忽略
       if ((opts.cc && String(opts.cc).trim()) || (opts.bcc && String(opts.bcc).trim())) {
-        var ccWrap = $('#cmpCcWrap', wrapper);
+        var ccWrap = cmpEl('ccWrap');
         if (ccWrap) ccWrap.style.display = '';
       }
-      // 初始附件（来自继续编辑草稿或转发的本地引用附件）挂载后立即渲染标签
       renderAttachChips();
 
-      function snapshotCompose() {
-        return JSON.stringify({
-          to: ($('#cmpTo', wrapper) && $('#cmpTo', wrapper).value.trim()) || '',
-          cc: ($('#cmpCc', wrapper) && $('#cmpCc', wrapper).value.trim()) || '',
-          bcc: ($('#cmpBcc', wrapper) && $('#cmpBcc', wrapper).value.trim()) || '',
-          subject: ($('#cmpSubject', wrapper) && $('#cmpSubject', wrapper).value.trim()) || '',
-          body: stripSignatureFromHtml(editor),
-          attach: (compose.attachments || []).map(function (a) {
-            return (a.ref_message_id || '') + ':' + (a.part_index !== undefined ? a.part_index : '') + ':' + (a.filename || '') + ':' + (a.size || 0);
-          })
-        });
-      }
-      var initialSnapshot = snapshotCompose();
+      initialSnapshot = snapshotCompose();
       checkDirtyFn = function () {
         return snapshotCompose() !== initialSnapshot;
       };
+      saveAndCloseFn = function (afterClose) {
+        sendComposeTab(wrapper, compose, tabId, true, function () {
+          initialSnapshot = snapshotCompose();
+          setWorkTabDirty(tabId, false);
+          afterClose();
+        });
+      };
     }
   });
-
-  function renderAttachChips() {
-    var chips = $('#cmpAttachChips');
-    if (!chips) return;
-    // 正在读取的附件先占个位，让用户看得见「还没读完」，而不是以为附件丢了。
-    var pending = (compose.pendingAttach || []).map(function (name) {
-      return '<span class="chip pending">' + esc(name) + ' <span class="muted">准备中…</span></span>';
-    }).join('');
-    chips.innerHTML = compose.attachments.map(function (item, index) {
-      return '<span class="chip">' + esc(item.filename) + ' <span class="muted">' + esc(fmtSize(item.size)) + '</span>' +
-        '<button data-rm-attach="' + index + '">×</button></span>';
-    }).join('') + pending;
-    $$('[data-rm-attach]', chips).forEach(function (btn) {
-      btn.onclick = function () {
-        compose.attachments.splice(Number(btn.dataset.rmAttach), 1);
-        renderAttachChips();
-      };
-    });
-  }
-
-  function appendRecipients(list) {
-    var input = $('#cmpTo');
-    var parts = parseAddressInput(input.value).concat(list);
-    input.value = parts.join(', ');
-    autoGrowAddrBox(input);
-  }
+  return opened;
 }
 
 /* 收件人框自动增高：1 行起步，随内容长高，最多 ADDR_BOX_ROWS 行，再多就在框内滚动。
@@ -2038,11 +2469,11 @@ function applyTableAction(editor, ctx, act, panel) {
   if (act === 'drop') return tableRemove(editor, ctx);
   if (!ctx.table) return false;
   if (act === 'border-cell' || act === 'border-table') {
-    var borderSel = panel ? panel.querySelector('#cmpTblBorder') : null;
+    var borderSel = panel ? panel.querySelector('[data-tbl-el="border"]') : null;
     return applyTableBorder(ctx, borderSel ? borderSel.value : 'thin', act === 'border-cell' ? 'cell' : 'table');
   }
   if (act === 'bg-cell' || act === 'bg-table') {
-    var bg = panel ? panel.querySelector('#cmpTblBg') : null;
+    var bg = panel ? panel.querySelector('[data-tbl-el="bg"]') : null;
     if (!bg || !COLOR_HEX.test(bg.value)) return false;
     return applyTableBackground(ctx, bg.value, act === 'bg-cell' ? 'cell' : 'table');
   }
@@ -2155,8 +2586,8 @@ function applyTableBackground(ctx, color, scope) {
 function renderTablePanel(panel, onPick) {
   if (!panel) return;
   panel.innerHTML = '' +
-    '<div class="tbl-row tbl-head">按住选行列，点一下即插入 <b id="cmpTblPickLabel"></b></div>' +
-    '<div class="tbl-grid" id="cmpTblGrid"></div>' +
+    '<div class="tbl-row tbl-head">按住选行列，点一下即插入 <b data-tbl-el="pickLabel"></b></div>' +
+    '<div class="tbl-grid" data-tbl-el="grid"></div>' +
     '<div class="tbl-row">' +
     '  <button data-tbl="row-add" title="在当前行下方插入一行">＋行</button>' +
     '  <button data-tbl="row-del" title="删除当前行">－行</button>' +
@@ -2165,7 +2596,7 @@ function renderTablePanel(panel, onPick) {
     '  <button data-tbl="drop" class="danger" title="删除整个表格">删除表格</button>' +
     '</div>' +
     '<div class="tbl-row"><label>框线</label>' +
-    '  <select id="cmpTblBorder">' +
+    '  <select data-tbl-el="border">' +
     '    <option value="thin">细实线</option>' +
     '    <option value="medium">粗实线</option>' +
     '    <option value="dashed">虚线</option>' +
@@ -2176,12 +2607,12 @@ function renderTablePanel(panel, onPick) {
     '  <button data-tbl="border-table">整表</button>' +
     '</div>' +
     '<div class="tbl-row"><label>底色</label>' +
-    '  <input type="color" id="cmpTblBg" value="#fff3cd">' +
+    '  <input type="color" data-tbl-el="bg" value="#fff3cd">' +
     '  <button data-tbl="bg-cell">单元格</button>' +
     '  <button data-tbl="bg-table">整表</button>' +
     '</div>' +
     '<div class="hint">先把光标放进表格再调整；从 Excel / Word 粘进来的表格同样可以这样改。</div>';
-  initTableGrid(panel.querySelector('#cmpTblGrid'), panel.querySelector('#cmpTblPickLabel'), onPick);
+  initTableGrid(panel.querySelector('[data-tbl-el="grid"]'), panel.querySelector('[data-tbl-el="pickLabel"]'), onPick);
 }
 
 function initTableGrid(grid, label, onPick) {
@@ -2406,18 +2837,23 @@ function attachContactSuggest(input) {
   input.addEventListener('blur', function () { setTimeout(hide, 150); });
 }
 
-function sendCompose(asDraft) {
-  var compose = state.compose;
-  if (!compose) return;
-  var editor = $('#cmpBody');
+function sendComposeTab(wrapper, compose, tabId, asDraft, onDraftSaved) {
+  if (!wrapper || !compose) return;
+  function cmpEl(name) { return $('[data-cmp-el="' + name + '"]', wrapper); }
+  var editor = cmpEl('body');
   var body = collectCompose(editor);
-  var accountId = Number($('#cmpAccount').value);
+  var accEl = cmpEl('account');
+  var toEl = cmpEl('to');
+  var ccEl = cmpEl('cc');
+  var bccEl = cmpEl('bcc');
+  var subjEl = cmpEl('subject');
+  var accountId = Number(accEl ? accEl.value : compose.accountId);
   var payload = {
     account_id: accountId,
-    to: parseAddressInput($('#cmpTo').value),
-    cc: parseAddressInput($('#cmpCc') ? $('#cmpCc').value : ''),
-    bcc: parseAddressInput($('#cmpBcc') ? $('#cmpBcc').value : ''),
-    subject: $('#cmpSubject').value,
+    to: parseAddressInput(toEl ? toEl.value : ''),
+    cc: parseAddressInput(ccEl ? ccEl.value : ''),
+    bcc: parseAddressInput(bccEl ? bccEl.value : ''),
+    subject: subjEl ? subjEl.value : '',
     html: body.html,
     text: body.text,
     attachments: compose.attachments,
@@ -2429,21 +2865,30 @@ function sendCompose(asDraft) {
     toast('请至少填写一个收件人（或抄送 / 密送）', 'err');
     return;
   }
-  if (compose.pendingAttach && compose.pendingAttach.length) { toast('附件还在准备中，请稍候再发送', 'err'); return; }
-  var status = $('#cmpStatus');
+  if (compose.pendingAttach && compose.pendingAttach.length) {
+    toast('附件还在准备中，请稍候再发送', 'err');
+    return;
+  }
+  var status = cmpEl('status');
   if (status) status.textContent = asDraft ? '正在保存草稿…' : '正在发送…';
-  $$('[data-cmp="send"],[data-cmp="save-draft"]').forEach(function (b) { b.disabled = true; });
+  var actionBtns = $$('[data-cmp="send"],[data-cmp="save-draft"]', wrapper);
+  actionBtns.forEach(function (b) { b.disabled = true; });
   var promise = asDraft
     ? api('/api/drafts', { method: 'POST', body: payload })
     : api('/api/messages/send', { method: 'POST', body: payload });
   promise.then(function (data) {
-    // 下面紧接着就会刷新列表，不必再让关闭写信时的补刷多跑一遍。
-    state.refreshPending = false;
-    closeModal();
-    state.compose = null;
     if (asDraft) {
+      if (data && data.message_id) {
+        compose.draftId = data.message_id;
+        setWorkTabKey(tabId, 'compose-draft:' + data.message_id);
+      }
+      var now = new Date();
+      if (status) status.textContent = '草稿已保存 · ' + pad2(now.getHours()) + ':' + pad2(now.getMinutes());
+      actionBtns.forEach(function (b) { b.disabled = false; });
       toast('草稿已保存', 'ok');
+      if (typeof onDraftSaved === 'function') onDraftSaved(data);
     } else {
+      closeWorkTab(tabId);
       var refusedKeys = data.refused ? Object.keys(data.refused) : [];
       var extra = '';
       if (typeof data.recipients !== 'undefined') extra = '（' + data.recipients.length + ' 个收件人）';
@@ -2454,48 +2899,81 @@ function sendCompose(asDraft) {
       }
       if (data.server_message && data.server_synced === false) toast(data.server_message, '');
     }
-    reload().then(function () { if (state.view === 'mail') loadMessages(); });
+    reload().then(function () { if ($('#listBody')) loadMessages({ quiet: true }); });
   }).catch(function (err) {
     if (status) status.textContent = '';
-    $$('[data-cmp="send"],[data-cmp="save-draft"]').forEach(function (b) { b.disabled = false; });
+    actionBtns.forEach(function (b) { b.disabled = false; });
     toast(err.message, 'err');
   });
 }
 
 /* ===================================================================== 通讯录 */
 
-function renderContacts() {
-  var pane = $('#listPane');
+function renderContactsGroupOptions(panel) {
+  var sel = $('[data-ct-list="group"]', panel);
+  if (!sel) return;
+  var prev = sel.value || '';
   var groups = (state.boot && state.boot.groups) || [];
-  pane.innerHTML = '' +
-    '<div class="list-toolbar">' +
-    '  <input class="search" id="contactSearch" type="search" placeholder="搜索姓名、邮箱、电话或公司" value="' + esc(state.contactQuery || '') + '">' +
-    '  <select id="contactGroup" style="max-width:170px"><option value="">全部分组</option>' +
-    groups.map(function (g) { return '<option value="' + esc(g.name) + '">' + esc(g.name) + '（' + (g.count || 0) + '）</option>'; }).join('') +
-    '  </select>' +
-    '  <button class="btn small" data-act="contact-search">搜索</button>' +
-    '  <div class="spacer"></div>' +
-    '  <button class="btn small primary" data-act="contact-new">新增联系人</button>' +
-    '  <button class="btn small" data-act="contact-harvest">从邮件中收集</button>' +
-    '  <button class="btn small" data-act="contact-groups">分组管理</button>' +
-    '  <button class="btn small" data-act="contact-import">导入 CSV</button>' +
-    '  <button class="btn small" data-act="contact-template">下载模板</button>' +
-    '  <button class="btn small" data-act="contact-export">导出 CSV</button>' +
-    '  <input type="file" id="contactFile" accept=".csv,text/csv" class="hidden">' +
-    '</div>' +
-    '<div class="list-body" id="contactList"></div>';
-  loadContacts();
+  sel.innerHTML = '<option value="">全部分组</option>' +
+    groups.map(function (g) {
+      return '<option value="' + esc(g.name) + '"' + (g.name === prev ? ' selected' : '') + '>' +
+        esc(g.name) + '（' + (g.count || 0) + '）</option>';
+    }).join('');
 }
 
-function loadContacts() {
-  var list = $('#contactList');
+function openContactsTab() {
+  return openWorkTab({
+    key: 'view:contacts',
+    viewName: 'contacts',
+    icon: '📒',
+    title: '通讯录',
+    html: '' +
+      '<div class="list-toolbar">' +
+      '  <input class="search" data-ct-list="search" type="search" placeholder="搜索姓名、邮箱、电话或公司" value="' + esc(state.contactQuery || '') + '">' +
+      '  <select data-ct-list="group" style="max-width:170px"><option value="">全部分组</option></select>' +
+      '  <button class="btn small" data-act="contact-search">搜索</button>' +
+      '  <div class="spacer"></div>' +
+      '  <button class="btn small primary" data-act="contact-new">新增联系人</button>' +
+      '  <button class="btn small" data-act="contact-harvest">从邮件中收集</button>' +
+      '  <button class="btn small" data-act="contact-groups">分组管理</button>' +
+      '  <button class="btn small" data-act="contact-import">导入 CSV</button>' +
+      '  <button class="btn small" data-act="contact-template">下载模板</button>' +
+      '  <button class="btn small" data-act="contact-export">导出 CSV</button>' +
+      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+      '  <input type="file" data-ct-list="file" accept=".csv,text/csv" class="hidden">' +
+      '</div>' +
+      '<div class="list-body" data-ct-list="body"></div>',
+    onMount: function (panel) {
+      renderContactsGroupOptions(panel);
+      panel.addEventListener('click', function (event) { onContactsClick(event, panel); });
+      panel.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter' && event.target.matches('[data-ct-list="search"]')) {
+          event.preventDefault();
+          state.contactQuery = event.target.value.trim();
+          loadContactsInto(panel);
+        }
+      });
+      panel.addEventListener('change', function (event) {
+        if (event.target.matches('[data-ct-list="group"]')) loadContactsInto(panel);
+        if (event.target.matches('[data-ct-list="file"]')) importContactsFile(event.target.files[0]);
+      });
+      loadContactsInto(panel);
+    }
+  });
+}
+
+function loadContactsInto(panel) {
+  if (!panel) return;
+  var list = $('[data-ct-list="body"]', panel);
   if (!list) return;
+  var groupSel = $('[data-ct-list="group"]', panel);
   list.innerHTML = '<div class="empty">正在加载…</div>';
   api('/api/contacts', {
-    params: { q: state.contactQuery || '', group: ($('#contactGroup') && $('#contactGroup').value) || '' }
+    params: { q: state.contactQuery || '', group: (groupSel && groupSel.value) || '' }
   }).then(function (data) {
     state.contacts = data.contacts;
-    state.boot.groups = data.groups;
+    if (state.boot) state.boot.groups = data.groups;
+    renderContactsGroupOptions(panel);
     if (!data.contacts.length) {
       list.innerHTML = '<div class="empty"><div class="big">通讯录为空</div>' +
         '<div>可以手动新增联系人，或点击「从邮件中收集」自动整理往来地址。</div></div>';
@@ -2520,22 +2998,36 @@ function loadContacts() {
   }).catch(function (err) { list.innerHTML = '<div class="empty">加载失败：' + esc(err.message) + '</div>'; });
 }
 
-function onContactsClick(event) {
+function refreshContactsTab() {
+  loadSuggestContacts();
+  var tab = findWorkTabByKey('view:contacts');
+  if (tab && tab.panel) {
+    renderContactsGroupOptions(tab.panel);
+    loadContactsInto(tab.panel);
+  }
+}
+
+function onContactsClick(event, panel) {
   var target = event.target;
-  if (target.closest('[data-act="contact-search"]')) { state.contactQuery = $('#contactSearch').value.trim(); loadContacts(); return; }
+  if (target.closest('[data-act="contact-search"]')) {
+    var searchEl = $('[data-ct-list="search"]', panel);
+    state.contactQuery = searchEl ? searchEl.value.trim() : '';
+    loadContactsInto(panel);
+    return;
+  }
   if (target.closest('[data-act="contact-new"]')) { openContactModal(null); return; }
   if (target.closest('[data-act="contact-groups"]')) { openGroupManager(); return; }
   if (target.closest('[data-act="contact-export"]')) { exportContacts(); return; }
   if (target.closest('[data-act="contact-template"]')) { downloadContactTemplate(); return; }
   if (target.closest('[data-act="contact-import"]')) {
-    var file = $('#contactFile');
+    var file = $('[data-ct-list="file"]', panel);
     if (file) { file.value = ''; file.click(); }
     return;
   }
   if (target.closest('[data-act="contact-harvest"]')) {
     api('/api/contacts/harvest', { method: 'POST', body: {} }).then(function (data) {
       toast('收集完成：新增 ' + data.added + ' 个，已存在 ' + data.skipped + ' 个', 'ok');
-      loadContacts();
+      refreshContactsTab();
     }).catch(function (err) { toast(err.message, 'err'); });
     return;
   }
@@ -2553,7 +3045,9 @@ function onContactsClick(event) {
     confirmBox('删除联系人', '确定要删除这个联系人吗？', function () {
       api('/api/contacts/' + id, { method: 'DELETE' }).then(function () {
         toast('已删除', 'ok');
-        loadContacts();
+        var editTab = findWorkTabByKey('contact-edit:' + id);
+        if (editTab) closeWorkTab(editTab.id);
+        refreshContactsTab();
       }).catch(function (err) { toast(err.message, 'err'); });
     });
   }
@@ -2562,55 +3056,114 @@ function onContactsClick(event) {
 function openContactModal(contact) {
   contact = contact || {};
   var groups = (state.boot && state.boot.groups) || [];
-  openModal(modalHeader(contact.id ? '编辑联系人' : '新增联系人') +
-    '<div class="modal-body">' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>姓名</label><input id="ctName" type="text" value="' + esc(contact.name || '') + '"></div>' +
-    '    <div class="field"><label>邮箱</label><input id="ctEmail" type="text" value="' + esc(contact.email || '') + '"></div>' +
-    '  </div>' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>电话</label><input id="ctPhone" type="text" value="' + esc(contact.phone || '') + '"></div>' +
-    '    <div class="field"><label>公司</label><input id="ctCompany" type="text" value="' + esc(contact.company || '') + '"></div>' +
-    '  </div>' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>职务</label><input id="ctTitle" type="text" value="' + esc(contact.title || '') + '"></div>' +
-    '    <div class="field"><label>分组（用逗号分隔）</label><input id="ctGroups" type="text" value="' + esc((contact.groups || []).join(', ')) + '" list="ctGroupList">' +
-    '      <datalist id="ctGroupList">' + groups.map(function (g) { return '<option value="' + esc(g.name) + '"></option>'; }).join('') + '</datalist>' +
-    '    </div>' +
-    '  </div>' +
-    '  <div class="field"><label>备注</label><textarea id="ctNote" rows="3">' + esc(contact.note || '') + '</textarea></div>' +
-    '  <div class="switch-row"><input type="checkbox" id="ctFav"' + (contact.is_favorite ? ' checked' : '') + '>' +
-    '    <label for="ctFav">标记为常用联系人</label></div>' +
-    '</div>' +
-    '<div class="modal-foot">' +
-    '  <button class="btn primary" data-ct="save">保存</button>' +
-    (contact.email ? '<button class="btn" data-ct="write">写邮件</button>' : '') +
-    '  <div class="spacer"></div>' +
-    '  <button class="btn ghost" data-act="close-modal">取消</button>' +
-    '</div>', {
-    onMount: function (wrapper) {
+  var pfx = 'ct_' + (++tabSeq) + '_';
+  var isDirty = function () { return false; };
+
+  function contactTabTitle(nameVal, emailVal) {
+    var label = String(nameVal || emailVal || '').trim();
+    if (contact.id) return '联系人：' + (label || '编辑');
+    return label ? ('新增联系人：' + label) : '新增联系人';
+  }
+
+  var initTitle = contactTabTitle(contact.name, contact.email);
+  return openWorkTab({
+    key: contact.id ? ('contact-edit:' + contact.id) : '',
+    icon: '👤',
+    title: initTitle,
+    html:
+      '<div class="work-page-head">' +
+      '  <h3 data-ct-el="headTitle">' + esc(initTitle) + '</h3>' +
+      '  <div class="spacer"></div>' +
+      '  <button class="btn small primary" data-ct="save">保存</button>' +
+      (contact.email ? '<button class="btn small" data-ct="write">写邮件</button>' : '') +
+      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+      '</div>' +
+      '<div class="work-page-body"><div class="work-page-inner">' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>姓名</label><input data-ct-el="name" type="text" value="' + esc(contact.name || '') + '"></div>' +
+      '    <div class="field"><label>邮箱</label><input data-ct-el="email" type="text" value="' + esc(contact.email || '') + '"></div>' +
+      '  </div>' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>电话</label><input data-ct-el="phone" type="text" value="' + esc(contact.phone || '') + '"></div>' +
+      '    <div class="field"><label>公司</label><input data-ct-el="company" type="text" value="' + esc(contact.company || '') + '"></div>' +
+      '  </div>' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>职务</label><input data-ct-el="title" type="text" value="' + esc(contact.title || '') + '"></div>' +
+      '    <div class="field"><label>分组（用逗号分隔）</label><input data-ct-el="groups" type="text" value="' + esc((contact.groups || []).join(', ')) + '" list="' + pfx + 'groupList">' +
+      '      <datalist id="' + pfx + 'groupList">' + groups.map(function (g) { return '<option value="' + esc(g.name) + '"></option>'; }).join('') + '</datalist>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div class="field"><label>备注</label><textarea data-ct-el="note" rows="3">' + esc(contact.note || '') + '</textarea></div>' +
+      '  <div class="switch-row"><input type="checkbox" data-ct-el="fav" id="' + pfx + 'fav"' + (contact.is_favorite ? ' checked' : '') + '>' +
+      '    <label for="' + pfx + 'fav">标记为常用联系人</label></div>' +
+      '</div></div>' +
+      '<div class="work-page-foot">' +
+      '  <button class="btn primary" data-ct="save">保存</button>' +
+      (contact.email ? '<button class="btn" data-ct="write">写邮件</button>' : '') +
+      '  <div class="spacer"></div>' +
+      '  <button class="btn ghost" data-tab-close-self="1">取消</button>' +
+      '</div>',
+    beforeClose: function (proceed) {
+      if (isDirty()) {
+        confirmBox('放弃未保存的联系人', '当前联系人标签页中有未保存的修改，确定关闭吗？', proceed);
+        return false;
+      }
+      return true;
+    },
+    onMount: function (wrapper, tabId) {
+      function ctEl(name) { return $('[data-ct-el="' + name + '"]', wrapper); }
+      function snapshot() {
+        return JSON.stringify({
+          name: ctEl('name').value.trim(),
+          email: ctEl('email').value.trim(),
+          phone: ctEl('phone').value.trim(),
+          company: ctEl('company').value.trim(),
+          title: ctEl('title').value.trim(),
+          groups: ctEl('groups').value.trim(),
+          note: ctEl('note').value,
+          fav: ctEl('fav').checked
+        });
+      }
+      var initialSnap = snapshot();
+      isDirty = function () { return snapshot() !== initialSnap; };
+
+      wrapper.addEventListener('input', function () {
+        var nextTitle = contactTabTitle(ctEl('name').value, ctEl('email').value);
+        setWorkTabTitle(tabId, nextTitle);
+        var h3 = ctEl('headTitle');
+        if (h3) h3.textContent = nextTitle;
+        setWorkTabDirty(tabId, isDirty());
+      });
+      wrapper.addEventListener('change', function () {
+        setWorkTabDirty(tabId, isDirty());
+      });
+
       wrapper.addEventListener('click', function (event) {
         var btn = event.target.closest('[data-ct]');
         if (!btn) return;
-        if (btn.dataset.ct === 'write') { closeModal(); openCompose({ to: contact.email }); return; }
+        if (btn.dataset.ct === 'write') {
+          var toMail = ctEl('email').value.trim() || contact.email;
+          if (toMail) openCompose({ to: toMail });
+          return;
+        }
         var payload = {
-          name: $('#ctName').value.trim(),
-          email: $('#ctEmail').value.trim(),
-          phone: $('#ctPhone').value.trim(),
-          company: $('#ctCompany').value.trim(),
-          title: $('#ctTitle').value.trim(),
-          groups: $('#ctGroups').value,
-          note: $('#ctNote').value,
-          is_favorite: $('#ctFav').checked
+          name: ctEl('name').value.trim(),
+          email: ctEl('email').value.trim(),
+          phone: ctEl('phone').value.trim(),
+          company: ctEl('company').value.trim(),
+          title: ctEl('title').value.trim(),
+          groups: ctEl('groups').value,
+          note: ctEl('note').value,
+          is_favorite: ctEl('fav').checked
         };
         if (!payload.name && !payload.email) { toast('请至少填写姓名或邮箱', 'err'); return; }
         var promise = contact.id
           ? api('/api/contacts/' + contact.id, { method: 'PUT', body: payload })
           : api('/api/contacts', { method: 'POST', body: payload });
         promise.then(function () {
-          closeModal();
+          closeWorkTab(tabId);
           toast('已保存', 'ok');
-          loadContacts();
+          refreshContactsTab();
         }).catch(function (err) { toast(err.message, 'err'); });
       });
     }
@@ -2635,7 +3188,7 @@ function openGroupManager() {
         var btn = event.target.closest('[data-grp],[data-grp-rename],[data-grp-remove]');
         if (!btn) return;
         if (btn.dataset.grp === 'add') {
-          var name = $('#grpName').value.trim();
+          var name = $('#grpName', wrapper).value.trim();
           if (!name) { toast('请输入分组名称', 'err'); return; }
           api('/api/contact-groups', { method: 'POST', body: { name: name } }).then(function () {
             closeModal(); refreshGroups(); toast('已新增分组', 'ok');
@@ -2662,8 +3215,8 @@ function openGroupManager() {
 
 function refreshGroups() {
   api('/api/contact-groups').then(function (data) {
-    state.boot.groups = data.groups;
-    if (state.view === 'contacts') loadContacts();
+    if (state.boot) state.boot.groups = data.groups;
+    refreshContactsTab();
   }).catch(function () { });
 }
 
@@ -2801,8 +3354,12 @@ function importContactsFile(file) {
     api('/api/contacts/import', { method: 'POST', body: { contacts: contacts } }).then(function (data) {
       toast('导入完成：新增 ' + data.added + '，更新 ' + data.updated + '，跳过 ' + data.skipped, 'ok');
       state.contactQuery = '';
+      var tab = findWorkTabByKey('view:contacts');
+      if (tab && tab.panel) {
+        var searchEl = $('[data-ct-list="search"]', tab.panel);
+        if (searchEl) searchEl.value = '';
+      }
       refreshGroups();
-      loadContacts();
     }).catch(function (err) { toast(err.message, 'err'); });
   };
   reader.onerror = function () { toast('读取文件失败', 'err'); };
@@ -2844,13 +3401,14 @@ function openContactPicker(onPick) {
 
 /* ===================================================================== 账号 */
 
-function renderAccounts() {
-  var pane = $('#listPane');
+function renderAccountsInto(pane) {
+  if (!pane) return;
   var accounts = (state.boot && state.boot.accounts) || [];
   var html = '<div class="panel"><div class="panel-head"><h2>邮箱账号</h2>' +
     '<div class="spacer"></div>' +
     '<button class="btn small primary" data-act="account-new">新增账号</button>' +
-    '<button class="btn small" data-act="account-refresh">刷新状态</button></div>';
+    '<button class="btn small" data-act="account-refresh">刷新状态</button>' +
+    '<button class="btn small ghost" data-tab-close-self="1">关闭标签</button></div>';
   if (!accounts.length) {
     html += '<div class="card"><div class="empty"><div class="big">还没有邮箱账号</div>' +
       '<div>支持的收信协议：POP3 / IMAP；发信协议：SMTP。' +
@@ -2858,7 +3416,7 @@ function renderAccounts() {
       '<div style="margin-top:14px"><button class="btn primary" data-act="account-new">立即添加账号</button></div></div></div>';
   } else {
     html += '<div class="grid-2">' + accounts.map(function (a) {
-      var sync = (state.boot.sync || {})[String(a.id)] || {};
+      var sync = ((state.boot && state.boot.sync) || {})[String(a.id)] || {};
       var status = sync.running
         ? '<span class="tag">收信中…</span>'
         : (a.last_sync_status === 'error'
@@ -2886,15 +3444,36 @@ function renderAccounts() {
   pane.innerHTML = html;
 }
 
+function openAccountsTab() {
+  var opened = openWorkTab({
+    key: 'view:accounts',
+    viewName: 'accounts',
+    icon: '⚙️',
+    title: '账号管理',
+    html: '',
+    onMount: function (panel) {
+      renderAccountsInto(panel);
+      panel.addEventListener('click', function (event) { onAccountsClick(event); });
+    }
+  });
+  if (opened.reused && opened.panel) renderAccountsInto(opened.panel);
+  return opened;
+}
+
+function refreshAccountsTab() {
+  var tab = findWorkTabByKey('view:accounts');
+  if (tab && tab.panel) renderAccountsInto(tab.panel);
+}
+
 function progressPercent(sync) {
   if (!sync.total) return sync.running ? 8 : 0;
   return Math.min(100, Math.round((sync.current / sync.total) * 100));
 }
 
 function renderAccountStatus() {
-  if (state.view !== 'accounts') return;
-  var pane = $('#listPane');
-  if (!pane) return;
+  var tab = findWorkTabByKey('view:accounts');
+  if (!tab || !tab.panel || !state.boot) return;
+  var pane = tab.panel;
   (state.boot.accounts || []).forEach(function (a) {
     var card = pane.querySelector('[data-account-card="' + a.id + '"]');
     if (!card) return;
@@ -2908,7 +3487,7 @@ function onAccountsClick(event) {
   var target = event.target;
   if (target.closest('[data-act="account-new"]')) { openAccountModal(null); return; }
   if (target.closest('[data-act="account-refresh"]')) {
-    reload().then(renderAccounts).catch(function (err) { toast(err.message, 'err'); });
+    reload().then(refreshAccountsTab).catch(function (err) { toast(err.message, 'err'); });
     return;
   }
   var sync = target.closest('[data-acc-sync]');
@@ -2937,7 +3516,7 @@ function onAccountsClick(event) {
   }
   var edit = target.closest('[data-acc-edit]');
   if (edit) {
-    var account = state.boot.accounts.filter(function (a) { return a.id === Number(edit.dataset.accEdit); })[0];
+    var account = ((state.boot && state.boot.accounts) || []).filter(function (a) { return a.id === Number(edit.dataset.accEdit); })[0];
     openAccountModal(account);
     return;
   }
@@ -2947,11 +3526,14 @@ function onAccountsClick(event) {
     confirmBox('删除账号', '删除账号会同时删除该账号在本地归档的全部邮件（.eml 文件），且不可恢复。是否继续？', function () {
       api('/api/accounts/' + id + '?purge=1', { method: 'DELETE' }).then(function () {
         toast('账号已删除', 'ok');
+        var editTab = findWorkTabByKey('account-edit:' + id);
+        if (editTab) closeWorkTab(editTab.id);
         reload().then(function () {
           if (state.target.accountId === id) {
             state.target = { accountId: (state.boot.accounts[0] || {}).id || null, folderId: null, kind: 'inbox' };
+            if ($('#listBody')) renderMail();
           }
-          renderAccounts();
+          refreshAccountsTab();
         });
       }).catch(function (err) { toast(err.message, 'err'); });
     });
@@ -2969,95 +3551,118 @@ function securityOptions(current) {
 function openAccountModal(account) {
   account = account || { protocol: 'pop3', in_security: 'ssl', out_security: 'ssl', in_port: 995, out_port: 465, sync_interval: 300, out_use_in_auth: 1, sync_enabled: 1 };
   var isNew = !account.id;
-  var providerList = (state.boot.providers || []).map(function (p) {
+  var pfx = 'ac_' + (++tabSeq) + '_';
+  var providers = (state.boot && state.boot.providers) || [];
+  var providerList = providers.map(function (p) {
     return '<option value="' + p.id + '">' + esc(p.name) + '</option>';
   }).join('');
-  openModal(modalHeader(isNew ? '新增邮箱账号' : '编辑邮箱账号') +
-    '<div class="modal-body">' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>邮箱服务商</label><select id="acProvider"><option value="">自动识别 / 自定义</option>' + providerList + '</select></div>' +
-    '    <div class="field"><label>账号备注名</label><input id="acName" type="text" value="' + esc(account.name || '') + '" placeholder="例如：工作邮箱"></div>' +
-    '  </div>' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>邮箱地址 *</label><input id="acEmail" type="text" value="' + esc(account.email || '') + '" placeholder="you@example.com"></div>' +
-    '    <div class="field"><label>发件显示名</label><input id="acDisplayName" type="text" value="' + esc(account.display_name || '') + '"></div>' +
-    '  </div>' +
-    '  <hr style="border:none;border-top:1px solid #e4e8ee;margin:6px 0 14px">' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>收信协议</label><select id="acProtocol">' +
-    '<option value="pop3"' + (account.protocol === 'pop3' ? ' selected' : '') + '>POP3</option>' +
-    '<option value="imap"' + (account.protocol === 'imap' ? ' selected' : '') + '>IMAP</option></select></div>' +
-    '    <div class="field grow-2"><label>收信服务器</label><input id="acInHost" type="text" value="' + esc(account.in_host || '') + '"></div>' +
-    '    <div class="field"><label>端口</label><input id="acInPort" type="number" value="' + esc(account.in_port || '') + '"></div>' +
-    '    <div class="field"><label>加密</label><select id="acInSecurity">' + securityOptions(account.in_security) + '</select></div>' +
-    '  </div>' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>收信用户名</label><input id="acInUser" type="text" value="' + esc(account.in_user || '') + '" placeholder="留空则使用邮箱地址"></div>' +
-    '    <div class="field"><label>收信密码 / 授权码' + (isNew ? '' : '（留空表示不修改）') + '</label><input id="acInPassword" type="password" placeholder="' + (account.in_password_set ? '已保存，留空不修改' : '') + '"></div>' +
-    '  </div>' +
-    '  <div class="switch-row"><input type="checkbox" id="acInsecure"' + (account.in_allow_insecure ? ' checked' : '') + '>' +
-    '    <label for="acInsecure">允许自签名 / 无效证书（自建服务器）</label></div>' +
-    '  <div class="switch-row"><input type="checkbox" id="acKeep"' + (account.pop3_keep_server ? ' checked' : '') + '>' +
-    '    <label for="acKeep">POP3：保留服务器上的邮件副本<small class="hint">不勾选则收信成功后从服务器删除</small></label></div>' +
-    '  <div class="switch-row"><input type="checkbox" id="acSyncAll"' + (account.imap_sync_all ? ' checked' : '') + '>' +
-    '    <label for="acSyncAll">IMAP：同步全部文件夹<small class="hint">不勾选则只同步收件箱、已发送、草稿、垃圾、已删除等标准文件夹</small></label></div>' +
-    '  <hr style="border:none;border-top:1px solid #e4e8ee;margin:6px 0 14px">' +
-    '  <div class="field-row">' +
-    '    <div class="field grow-2"><label>发信服务器（SMTP）</label><input id="acOutHost" type="text" value="' + esc(account.out_host || '') + '"></div>' +
-    '    <div class="field"><label>端口</label><input id="acOutPort" type="number" value="' + esc(account.out_port || '') + '"></div>' +
-    '    <div class="field"><label>加密</label><select id="acOutSecurity">' + securityOptions(account.out_security) + '</select></div>' +
-    '  </div>' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>发信用户名</label><input id="acOutUser" type="text" value="' + esc(account.out_user || '') + '"></div>' +
-    '    <div class="field"><label>发信密码 / 授权码' + (isNew ? '' : '（留空表示不修改）') + '</label><input id="acOutPassword" type="password" placeholder="' + (account.out_password_set ? '已保存，留空不修改' : '') + '"></div>' +
-    '  </div>' +
-    '  <div class="switch-row"><input type="checkbox" id="acUseIn"' + (account.out_use_in_auth ? ' checked' : '') + '>' +
-    '    <label for="acUseIn">发信时使用与收信相同的用户名和密码</label></div>' +
-    '  <div class="switch-row"><input type="checkbox" id="acSaveSent"' + (account.save_sent_to_server ? ' checked' : '') + '>' +
-    '    <label for="acSaveSent">发信后把副本同步到服务器「已发送」（仅 IMAP）<small class="hint">默认关闭。开启后副本会写进服务器「已发送」，若该邮箱同时被 QQ邮箱等客户端「代收」，副本可能被扫进对方的收件箱；肥牛邮箱本地始终保留已发送副本，无需开启</small></label></div>' +
-    '  <hr style="border:none;border-top:1px solid #e4e8ee;margin:6px 0 14px">' +
-    '  <div class="switch-row"><input type="checkbox" id="acSyncEnabled"' + (account.sync_enabled ? ' checked' : '') + '>' +
-    '    <label for="acSyncEnabled">自动收取新邮件</label></div>' +
-    '  <div class="field"><label>自动收信间隔（秒，最小 60）</label><input id="acInterval" type="number" value="' + esc(account.sync_interval || 300) + '"></div>' +
-    '  <div class="field"><label>邮件签名</label><textarea id="acSignature" rows="3">' + esc(account.signature || '') + '</textarea></div>' +
-    '</div>' +
-    '<div class="modal-foot">' +
-    '  <button class="btn primary" data-ac="save">保存</button>' +
-    '  <button class="btn" data-ac="test-in">测试收信</button>' +
-    '  <button class="btn" data-ac="test-out">测试发信</button>' +
-    '  <div class="spacer"></div>' +
-    '  <span class="hint" id="acStatus"></span>' +
-    '  <button class="btn ghost" data-act="close-modal">取消</button>' +
-    '</div>', {
-    wide: true,
-    onMount: function (wrapper) {
-      var providerSelect = $('#acProvider', wrapper);
+  var isDirty = function () { return false; };
+
+  function accountTabTitle(nameVal, emailVal) {
+    var label = String(nameVal || emailVal || '').trim();
+    if (!isNew) return '编辑账号：' + (label || account.email || '');
+    return label ? ('新增账号：' + label) : '新增邮箱账号';
+  }
+
+  var initTitle = accountTabTitle(account.name, account.email);
+  return openWorkTab({
+    key: account.id ? ('account-edit:' + account.id) : '',
+    icon: '⚙️',
+    title: initTitle,
+    html:
+      '<div class="work-page-head">' +
+      '  <h3 data-ac-el="headTitle">' + esc(initTitle) + '</h3>' +
+      '  <div class="spacer"></div>' +
+      '  <button class="btn small primary" data-ac="save">保存</button>' +
+      '  <button class="btn small" data-ac="test-in">测试收信</button>' +
+      '  <button class="btn small" data-ac="test-out">测试发信</button>' +
+      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+      '</div>' +
+      '<div class="work-page-body"><div class="work-page-inner">' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>邮箱服务商</label><select data-ac-el="provider"><option value="">自动识别 / 自定义</option>' + providerList + '</select></div>' +
+      '    <div class="field"><label>账号备注名</label><input data-ac-el="name" type="text" value="' + esc(account.name || '') + '" placeholder="例如：工作邮箱"></div>' +
+      '  </div>' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>邮箱地址 *</label><input data-ac-el="email" type="text" value="' + esc(account.email || '') + '" placeholder="you@example.com"></div>' +
+      '    <div class="field"><label>发件显示名</label><input data-ac-el="displayName" type="text" value="' + esc(account.display_name || '') + '"></div>' +
+      '  </div>' +
+      '  <hr style="border:none;border-top:1px solid #e4e8ee;margin:6px 0 14px">' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>收信协议</label><select data-ac-el="protocol">' +
+      '<option value="pop3"' + (account.protocol === 'pop3' ? ' selected' : '') + '>POP3</option>' +
+      '<option value="imap"' + (account.protocol === 'imap' ? ' selected' : '') + '>IMAP</option></select></div>' +
+      '    <div class="field grow-2"><label>收信服务器</label><input data-ac-el="inHost" type="text" value="' + esc(account.in_host || '') + '"></div>' +
+      '    <div class="field"><label>端口</label><input data-ac-el="inPort" type="number" value="' + esc(account.in_port || '') + '"></div>' +
+      '    <div class="field"><label>加密</label><select data-ac-el="inSecurity">' + securityOptions(account.in_security) + '</select></div>' +
+      '  </div>' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>收信用户名</label><input data-ac-el="inUser" type="text" value="' + esc(account.in_user || '') + '" placeholder="留空则使用邮箱地址"></div>' +
+      '    <div class="field"><label>收信密码 / 授权码' + (isNew ? '' : '（留空表示不修改）') + '</label><input data-ac-el="inPassword" type="password" placeholder="' + (account.in_password_set ? '已保存，留空不修改' : '') + '"></div>' +
+      '  </div>' +
+      '  <div class="switch-row"><input type="checkbox" data-ac-el="insecure" id="' + pfx + 'insecure"' + (account.in_allow_insecure ? ' checked' : '') + '>' +
+      '    <label for="' + pfx + 'insecure">允许自签名 / 无效证书（自建服务器）</label></div>' +
+      '  <div class="switch-row"><input type="checkbox" data-ac-el="keep" id="' + pfx + 'keep"' + (account.pop3_keep_server ? ' checked' : '') + '>' +
+      '    <label for="' + pfx + 'keep">POP3：保留服务器上的邮件副本<small class="hint">不勾选则收信成功后从服务器删除</small></label></div>' +
+      '  <div class="switch-row"><input type="checkbox" data-ac-el="syncAll" id="' + pfx + 'syncAll"' + (account.imap_sync_all ? ' checked' : '') + '>' +
+      '    <label for="' + pfx + 'syncAll">IMAP：同步全部文件夹<small class="hint">不勾选则只同步收件箱、已发送、草稿、垃圾、已删除等标准文件夹</small></label></div>' +
+      '  <hr style="border:none;border-top:1px solid #e4e8ee;margin:6px 0 14px">' +
+      '  <div class="field-row">' +
+      '    <div class="field grow-2"><label>发信服务器（SMTP）</label><input data-ac-el="outHost" type="text" value="' + esc(account.out_host || '') + '"></div>' +
+      '    <div class="field"><label>端口</label><input data-ac-el="outPort" type="number" value="' + esc(account.out_port || '') + '"></div>' +
+      '    <div class="field"><label>加密</label><select data-ac-el="outSecurity">' + securityOptions(account.out_security) + '</select></div>' +
+      '  </div>' +
+      '  <div class="field-row">' +
+      '    <div class="field"><label>发信用户名</label><input data-ac-el="outUser" type="text" value="' + esc(account.out_user || '') + '"></div>' +
+      '    <div class="field"><label>发信密码 / 授权码' + (isNew ? '' : '（留空表示不修改）') + '</label><input data-ac-el="outPassword" type="password" placeholder="' + (account.out_password_set ? '已保存，留空不修改' : '') + '"></div>' +
+      '  </div>' +
+      '  <div class="switch-row"><input type="checkbox" data-ac-el="useIn" id="' + pfx + 'useIn"' + (account.out_use_in_auth ? ' checked' : '') + '>' +
+      '    <label for="' + pfx + 'useIn">发信时使用与收信相同的用户名和密码</label></div>' +
+      '  <div class="switch-row"><input type="checkbox" data-ac-el="saveSent" id="' + pfx + 'saveSent"' + (account.save_sent_to_server ? ' checked' : '') + '>' +
+      '    <label for="' + pfx + 'saveSent">发信后把副本同步到服务器「已发送」（仅 IMAP）<small class="hint">默认关闭。开启后副本会写进服务器「已发送」，若该邮箱同时被 QQ邮箱等客户端「代收」，副本可能被扫进对方的收件箱；肥牛邮箱本地始终保留已发送副本，无需开启</small></label></div>' +
+      '  <hr style="border:none;border-top:1px solid #e4e8ee;margin:6px 0 14px">' +
+      '  <div class="switch-row"><input type="checkbox" data-ac-el="syncEnabled" id="' + pfx + 'syncEnabled"' + (account.sync_enabled ? ' checked' : '') + '>' +
+      '    <label for="' + pfx + 'syncEnabled">自动收取新邮件</label></div>' +
+      '  <div class="field"><label>自动收信间隔（秒，最小 60）</label><input data-ac-el="interval" type="number" value="' + esc(account.sync_interval || 300) + '"></div>' +
+      '  <div class="field"><label>邮件签名</label><textarea data-ac-el="signature" rows="3">' + esc(account.signature || '') + '</textarea></div>' +
+      '</div></div>' +
+      '<div class="work-page-foot">' +
+      '  <button class="btn primary" data-ac="save">保存</button>' +
+      '  <button class="btn" data-ac="test-in">测试收信</button>' +
+      '  <button class="btn" data-ac="test-out">测试发信</button>' +
+      '  <div class="spacer"></div>' +
+      '  <span class="hint" data-ac-el="status"></span>' +
+      '  <button class="btn ghost" data-tab-close-self="1">取消</button>' +
+      '</div>',
+    beforeClose: function (proceed) {
+      if (isDirty()) {
+        confirmBox('放弃未保存的账号配置', '当前账号标签页中有未保存的修改，确定关闭吗？', proceed);
+        return false;
+      }
+      return true;
+    },
+    onMount: function (wrapper, tabId) {
+      function acEl(name) { return $('[data-ac-el="' + name + '"]', wrapper); }
+      var providerSelect = acEl('provider');
       if (account._provider) providerSelect.value = account._provider;
 
       function refreshProtocolFields() {
-        var protocol = $('#acProtocol').value;
-        $('#acKeep').disabled = protocol !== 'pop3';
-        $('#acSyncAll').disabled = protocol !== 'imap';
-        $('#acSaveSent').disabled = protocol !== 'imap';
-        if ($('#acKeep').disabled) $('#acKeep').closest('.switch-row').style.opacity = '.45';
-        else $('#acKeep').closest('.switch-row').style.opacity = '';
-        if ($('#acSyncAll').disabled) $('#acSyncAll').closest('.switch-row').style.opacity = '.45';
-        else $('#acSyncAll').closest('.switch-row').style.opacity = '';
+        var protocol = acEl('protocol').value;
+        var keep = acEl('keep');
+        var syncAll = acEl('syncAll');
+        var saveSent = acEl('saveSent');
+        keep.disabled = protocol !== 'pop3';
+        syncAll.disabled = protocol !== 'imap';
+        saveSent.disabled = protocol !== 'imap';
+        keep.closest('.switch-row').style.opacity = keep.disabled ? '.45' : '';
+        syncAll.closest('.switch-row').style.opacity = syncAll.disabled ? '.45' : '';
       }
       refreshProtocolFields();
-      $('#acProtocol', wrapper).addEventListener('change', function () {
-        refreshProtocolFields();
-        var protocol = this.value;
-        var guess = providerFor($('#acEmail').value.trim());
-        if (guess) applyProvider(guess, protocol, true);
-        if (protocol === 'imap' && !$('#acInPort').value) $('#acInPort').value = 993;
-        if (protocol === 'pop3' && !$('#acInPort').value) $('#acInPort').value = 995;
-      });
 
       function providerFor(email) {
         if (!email || email.indexOf('@') < 0) return null;
         var domain = email.split('@').pop().toLowerCase();
-        return (state.boot.providers || []).filter(function (p) {
+        return providers.filter(function (p) {
           return (p.domains || []).some(function (d) { return d === domain || domain.endsWith('.' + d); });
         })[0] || null;
       }
@@ -3065,34 +3670,64 @@ function openAccountModal(account) {
       function applyProvider(provider, protocol, force) {
         if (!provider) return;
         var incoming = provider[protocol] || provider.pop3;
-        if (incoming && (force || !$('#acInHost').value)) {
-          $('#acInHost').value = incoming.host;
-          $('#acInPort').value = incoming.port;
-          $('#acInSecurity').value = incoming.security;
+        if (incoming && (force || !acEl('inHost').value)) {
+          acEl('inHost').value = incoming.host;
+          acEl('inPort').value = incoming.port;
+          acEl('inSecurity').value = incoming.security;
         }
-        if (provider.smtp && (force || !$('#acOutHost').value)) {
-          $('#acOutHost').value = provider.smtp.host;
-          $('#acOutPort').value = provider.smtp.port;
-          $('#acOutSecurity').value = provider.smtp.security;
+        if (provider.smtp && (force || !acEl('outHost').value)) {
+          acEl('outHost').value = provider.smtp.host;
+          acEl('outPort').value = provider.smtp.port;
+          acEl('outSecurity').value = provider.smtp.security;
         }
         providerSelect.value = provider.id;
       }
 
+      function snapshot() {
+        return JSON.stringify(collectAccountForm(wrapper, account.id));
+      }
+      var initialSnap = snapshot();
+      isDirty = function () { return snapshot() !== initialSnap; };
+
+      function syncDirtyAndTitle() {
+        var nextTitle = accountTabTitle(acEl('name').value, acEl('email').value);
+        setWorkTabTitle(tabId, nextTitle);
+        var h3 = acEl('headTitle');
+        if (h3) h3.textContent = nextTitle;
+        setWorkTabDirty(tabId, isDirty());
+      }
+
+      acEl('protocol').addEventListener('change', function () {
+        refreshProtocolFields();
+        var protocol = this.value;
+        var guess = providerFor(acEl('email').value.trim());
+        if (guess) applyProvider(guess, protocol, true);
+        if (protocol === 'imap' && !acEl('inPort').value) acEl('inPort').value = 993;
+        if (protocol === 'pop3' && !acEl('inPort').value) acEl('inPort').value = 995;
+        syncDirtyAndTitle();
+      });
+
       providerSelect.addEventListener('change', function () {
-        var provider = (state.boot.providers || []).filter(function (p) { return p.id === providerSelect.value; })[0];
-        if (provider) applyProvider(provider, $('#acProtocol').value, true);
+        var provider = providers.filter(function (p) { return p.id === providerSelect.value; })[0];
+        if (provider) applyProvider(provider, acEl('protocol').value, true);
+        syncDirtyAndTitle();
       });
-      $('#acEmail', wrapper).addEventListener('blur', function () {
+
+      acEl('email').addEventListener('blur', function () {
         var guess = providerFor(this.value.trim());
-        if (guess) applyProvider(guess, $('#acProtocol').value, true);
-        if (!$('#acName').value) $('#acName').value = this.value.split('@')[0];
+        if (guess) applyProvider(guess, acEl('protocol').value, true);
+        if (!acEl('name').value) acEl('name').value = this.value.split('@')[0];
+        syncDirtyAndTitle();
       });
+
+      wrapper.addEventListener('input', syncDirtyAndTitle);
+      wrapper.addEventListener('change', syncDirtyAndTitle);
 
       wrapper.addEventListener('click', function (event) {
         var btn = event.target.closest('[data-ac]');
         if (!btn) return;
-        var payload = collectAccountForm(account.id);
-        var status = $('#acStatus');
+        var payload = collectAccountForm(wrapper, account.id);
+        var status = acEl('status');
         if (btn.dataset.ac === 'test-in') {
           status.textContent = '正在测试收信…';
           api('/api/accounts/test-incoming', { method: 'POST', body: payload })
@@ -3114,14 +3749,17 @@ function openAccountModal(account) {
             ? api('/api/accounts/' + account.id, { method: 'PUT', body: payload })
             : api('/api/accounts', { method: 'POST', body: payload });
           promise.then(function () {
-            closeModal();
+            closeWorkTab(tabId);
             toast('账号已保存', 'ok');
             reload().then(function () {
-              if (!account.id) {
+              if (!account.id && state.boot.accounts.length) {
                 var created = state.boot.accounts[state.boot.accounts.length - 1];
-                state.target = { accountId: created.id, folderId: null, kind: 'inbox' };
+                if (state.target.accountId === null) {
+                  state.target = { accountId: created.id, folderId: null, kind: 'inbox' };
+                  if ($('#listBody')) renderMail();
+                }
               }
-              if (state.view === 'accounts') renderAccounts();
+              refreshAccountsTab();
             });
           }).catch(function (err) { status.textContent = ''; toast(err.message, 'err'); });
         }
@@ -3138,32 +3776,33 @@ function showTestResult(title, rows, isError) {
     }).join('') + '</div>');
 }
 
-function collectAccountForm(id) {
+function collectAccountForm(wrapper, id) {
+  function acEl(name) { return $('[data-ac-el="' + name + '"]', wrapper); }
   var payload = {
-    name: $('#acName').value.trim(),
-    email: $('#acEmail').value.trim(),
-    display_name: $('#acDisplayName').value.trim(),
-    protocol: $('#acProtocol').value,
-    in_host: $('#acInHost').value.trim(),
-    in_port: Number($('#acInPort').value || 0),
-    in_security: $('#acInSecurity').value,
-    in_user: $('#acInUser').value.trim(),
-    in_allow_insecure: $('#acInsecure').checked,
-    pop3_keep_server: $('#acKeep').checked,
-    imap_sync_all: $('#acSyncAll').checked,
-    out_host: $('#acOutHost').value.trim(),
-    out_port: Number($('#acOutPort').value || 0),
-    out_security: $('#acOutSecurity').value,
-    out_user: $('#acOutUser').value.trim(),
-    out_use_in_auth: $('#acUseIn').checked,
-    save_sent_to_server: $('#acSaveSent').checked,
-    sync_enabled: $('#acSyncEnabled').checked,
-    sync_interval: Number($('#acInterval').value || 300),
-    signature: $('#acSignature').value
+    name: acEl('name').value.trim(),
+    email: acEl('email').value.trim(),
+    display_name: acEl('displayName').value.trim(),
+    protocol: acEl('protocol').value,
+    in_host: acEl('inHost').value.trim(),
+    in_port: Number(acEl('inPort').value || 0),
+    in_security: acEl('inSecurity').value,
+    in_user: acEl('inUser').value.trim(),
+    in_allow_insecure: acEl('insecure').checked,
+    pop3_keep_server: acEl('keep').checked,
+    imap_sync_all: acEl('syncAll').checked,
+    out_host: acEl('outHost').value.trim(),
+    out_port: Number(acEl('outPort').value || 0),
+    out_security: acEl('outSecurity').value,
+    out_user: acEl('outUser').value.trim(),
+    out_use_in_auth: acEl('useIn').checked,
+    save_sent_to_server: acEl('saveSent').checked,
+    sync_enabled: acEl('syncEnabled').checked,
+    sync_interval: Number(acEl('interval').value || 300),
+    signature: acEl('signature').value
   };
   if (id) payload.id = id;
-  var inPassword = $('#acInPassword').value;
-  var outPassword = $('#acOutPassword').value;
+  var inPassword = acEl('inPassword').value;
+  var outPassword = acEl('outPassword').value;
   if (inPassword) payload.in_password = inPassword;
   if (outPassword) payload.out_password = outPassword;
   return payload;
@@ -3171,16 +3810,8 @@ function collectAccountForm(id) {
 
 /* ===================================================================== 日志 */
 
-function renderLogs() {
-  var pane = $('#listPane');
-  pane.innerHTML = '<div class="panel"><div class="panel-head"><h2>运行日志</h2>' +
-    '<div class="spacer"></div><button class="btn small" data-act="log-refresh">刷新</button></div>' +
-    '<div id="logBody" class="card" style="padding:0;overflow:auto;max-height:calc(100vh - 150px)">正在加载…</div></div>';
-  loadLogs();
-}
-
-function loadLogs() {
-  var body = $('#logBody');
+function loadLogsInto(panel) {
+  var body = $('[data-log-el="body"]', panel);
   if (!body) return;
   api('/api/logs', { params: { limit: 300 } }).then(function (data) {
     if (!data.logs.length) { body.innerHTML = '<div class="empty">暂无日志</div>'; return; }
@@ -3194,68 +3825,106 @@ function loadLogs() {
   }).catch(function (err) { body.innerHTML = '<div class="empty">加载失败：' + esc(err.message) + '</div>'; });
 }
 
-/* ===================================================================== 工具 */
-
-function renderTools() {
-  var pane = $('#listPane');
-  pane.innerHTML = '<div class="panel"><div class="panel-head"><h2>工具</h2></div>' +
-    '<div class="grid-2">' +
-    '  <div class="card">' +
-    '    <div class="card-title">端口冲突检测</div>' +
-    '    <div class="hint">在修改应用端口前先检测是否被占用，可避免部署后服务无法启动。</div>' +
-    '    <div class="field-row" style="margin-top:10px">' +
-    '      <input id="portInput" type="number" value="' + esc(state.boot.app.port) + '" placeholder="端口号">' +
-    '      <button class="btn" data-act="port-check" style="flex:0 0 auto">检测</button>' +
-    '      <button class="btn ghost" data-act="port-scan" style="flex:0 0 auto">常用端口扫描</button>' +
-    '    </div>' +
-    '    <div id="portResult" class="hint" style="margin-top:8px">当前服务端口：' + esc(state.boot.app.port) + '</div>' +
-    '  </div>' +
-    '  <div class="card">' +
-    '    <div class="card-title">修改访问口令</div>' +
-    '    <div class="field"><label>原口令</label><input id="pwOld" type="password"></div>' +
-    '    <div class="field"><label>新口令（至少 6 位）</label><input id="pwNew" type="password"></div>' +
-    '    <div class="field"><label>确认新口令</label><input id="pwConfirm" type="password"></div>' +
-    '    <button class="btn primary" data-act="change-password">修改口令</button>' +
-    '    <div class="hint" style="margin-top:6px">修改后所有已登录的会话会立即失效，需要重新登录。</div>' +
-    '  </div>' +
-    '  <div class="card">' +
-    '    <div class="card-title">运行环境</div>' +
-    '    <div id="envBox" class="hint">正在读取…</div>' +
-    '  </div>' +
-    '  <div class="card">' +
-    '    <div class="card-title">访问方式</div>' +
-    '    <div class="hint">本服务同时提供两种访问方式，二者数据完全一致：</div>' +
-    '    <div class="field" style="margin-top:8px"><label>飞牛桌面窗口</label><div>在飞牛 OS 桌面双击「肥牛邮箱」图标</div></div>' +
-    '    <div class="field"><label>浏览器直连</label><div>http://&lt;NAS 的 IP&gt;:' + esc(state.boot.app.port) + '</div></div>' +
-    '    <div class="hint">端口可在「应用中心 → 已安装 → 肥牛邮箱 → 设置」中修改，保存后服务会自动重启。</div>' +
-    '  </div>' +
-    '</div></div>';
-  api('/api/env').then(function (data) {
-    var box = $('#envBox');
-    if (!box) return;
-    box.innerHTML = '<table class="simple">' + [
-      ['版本', data.app.name + ' ' + data.app.version],
-      ['Python', data.python],
-      ['服务端口', data.app.port],
-      ['数据目录', data.data_dir],
-      ['邮件归档目录', data.mailbox_dir],
-      ['索引数据库', data.db_path],
-      ['前端目录', data.www_dir],
-      ['启动时间', fmtFull(data.started)]
-    ].map(function (row) {
-      return '<tr><th style="width:110px;position:static">' + esc(row[0]) + '</th><td>' + esc(row[1]) + '</td></tr>';
-    }).join('') + '</table>';
-  }).catch(function () { });
+function openLogsTab() {
+  var opened = openWorkTab({
+    key: 'view:logs',
+    viewName: 'logs',
+    icon: '📋',
+    title: '运行日志',
+    html: '<div class="panel"><div class="panel-head"><h2>运行日志</h2>' +
+      '<div class="spacer"></div>' +
+      '<button class="btn small" data-act="log-refresh">刷新</button>' +
+      '<button class="btn small ghost" data-tab-close-self="1">关闭标签</button></div>' +
+      '<div data-log-el="body" class="card" style="padding:0;overflow:auto;max-height:calc(100vh - 180px)">正在加载…</div></div>',
+    onMount: function (panel) {
+      panel.addEventListener('click', function (event) {
+        if (event.target.closest('[data-act="log-refresh"]')) loadLogsInto(panel);
+      });
+      loadLogsInto(panel);
+    }
+  });
+  if (opened.reused && opened.panel) loadLogsInto(opened.panel);
+  return opened;
 }
 
-function onToolsClick(event) {
+/* ===================================================================== 工具 */
+
+function openToolsTab() {
+  var appPort = (state.boot && state.boot.app && state.boot.app.port) || '';
+  return openWorkTab({
+    key: 'view:tools',
+    viewName: 'tools',
+    icon: '🛠️',
+    title: '系统工具',
+    html: '<div class="panel"><div class="panel-head"><h2>工具</h2>' +
+      '<div class="spacer"></div><button class="btn small ghost" data-tab-close-self="1">关闭标签</button></div>' +
+      '<div class="grid-2">' +
+      '  <div class="card">' +
+      '    <div class="card-title">端口冲突检测</div>' +
+      '    <div class="hint">在修改应用端口前先检测是否被占用，可避免部署后服务无法启动。</div>' +
+      '    <div class="field-row" style="margin-top:10px">' +
+      '      <input data-tool-el="portInput" type="number" value="' + esc(appPort) + '" placeholder="端口号">' +
+      '      <button class="btn" data-act="port-check" style="flex:0 0 auto">检测</button>' +
+      '      <button class="btn ghost" data-act="port-scan" style="flex:0 0 auto">常用端口扫描</button>' +
+      '    </div>' +
+      '    <div data-tool-el="portResult" class="hint" style="margin-top:8px">当前服务端口：' + esc(appPort) + '</div>' +
+      '  </div>' +
+      '  <div class="card">' +
+      '    <div class="card-title">修改访问口令</div>' +
+      '    <div class="field"><label>原口令</label><input data-tool-el="pwOld" type="password"></div>' +
+      '    <div class="field"><label>新口令（至少 6 位）</label><input data-tool-el="pwNew" type="password"></div>' +
+      '    <div class="field"><label>确认新口令</label><input data-tool-el="pwConfirm" type="password"></div>' +
+      '    <button class="btn primary" data-act="change-password">修改口令</button>' +
+      '    <div class="hint" style="margin-top:6px">修改后所有已登录的会话会立即失效，需要重新登录。</div>' +
+      '  </div>' +
+      '  <div class="card">' +
+      '    <div class="card-title">运行环境</div>' +
+      '    <div data-tool-el="envBox" class="hint">正在读取…</div>' +
+      '  </div>' +
+      '  <div class="card">' +
+      '    <div class="card-title">访问方式</div>' +
+      '    <div class="hint">本服务同时提供两种访问方式，二者数据完全一致：</div>' +
+      '    <div class="field" style="margin-top:8px"><label>飞牛桌面窗口</label><div>在飞牛 OS 桌面双击「肥牛邮箱」图标</div></div>' +
+      '    <div class="field"><label>浏览器直连</label><div>http://&lt;NAS 的 IP&gt;:' + esc(appPort) + '</div></div>' +
+      '    <div class="hint">端口可在「应用中心 → 已安装 → 肥牛邮箱 → 设置」中修改，保存后服务会自动重启。</div>' +
+      '  </div>' +
+      '</div></div>',
+    onMount: function (panel) {
+      panel.addEventListener('click', function (event) { onToolsClick(event, panel); });
+      api('/api/env').then(function (data) {
+        var box = $('[data-tool-el="envBox"]', panel);
+        if (!box) return;
+        box.innerHTML = '<table class="simple">' + [
+          ['版本', data.app.name + ' ' + data.app.version],
+          ['Python', data.python],
+          ['服务端口', data.app.port],
+          ['数据目录', data.data_dir],
+          ['邮件归档目录', data.mailbox_dir],
+          ['索引数据库', data.db_path],
+          ['前端目录', data.www_dir],
+          ['启动时间', fmtFull(data.started)]
+        ].map(function (row) {
+          return '<tr><th style="width:110px;position:static">' + esc(row[0]) + '</th><td>' + esc(row[1]) + '</td></tr>';
+        }).join('') + '</table>';
+      }).catch(function () { });
+    }
+  });
+}
+
+function onToolsClick(event, panel) {
+  function toolEl(name) { return $('[data-tool-el="' + name + '"]', panel); }
   var target = event.target;
-  if (target.closest('[data-act="port-check"]')) { runPortCheck(Number($('#portInput').value)); return; }
+  if (target.closest('[data-act="port-check"]')) {
+    runPortCheck(Number(toolEl('portInput').value), toolEl('portResult'));
+    return;
+  }
   if (target.closest('[data-act="port-scan"]')) {
     var ports = [7300, 7301, 7302, 8080, 8081, 8888, 9090, 3000, 5000, 8000];
     Promise.all(ports.map(function (p) { return api('/api/port-check', { params: { port: p } }); }))
       .then(function (results) {
-        $('#portResult').innerHTML = results.map(function (r) {
+        var resBox = toolEl('portResult');
+        if (!resBox) return;
+        resBox.innerHTML = results.map(function (r) {
           return '<div><span class="tag ' + (r.free ? 'ok' : (r.is_current ? '' : 'danger')) + '">' +
             (r.free ? '可用' : (r.is_current ? '本应用占用' : '已占用')) + '</span> ' + esc(r.message) + '</div>';
         }).join('');
@@ -3263,22 +3932,24 @@ function onToolsClick(event) {
     return;
   }
   if (target.closest('[data-act="change-password"]')) {
-    var oldPw = $('#pwOld').value, newPw = $('#pwNew').value, confirmPw = $('#pwConfirm').value;
+    var oldEl = toolEl('pwOld'), newEl = toolEl('pwNew'), confirmEl = toolEl('pwConfirm');
+    var oldPw = oldEl.value, newPw = newEl.value, confirmPw = confirmEl.value;
     if (newPw.length < 6) { toast('新口令至少 6 位', 'err'); return; }
     if (newPw !== confirmPw) { toast('两次输入的新口令不一致', 'err'); return; }
     api('/api/password', { method: 'POST', body: { old_password: oldPw, new_password: newPw } }).then(function (data) {
       state.token = data.token;
       localStorage.setItem(TOKEN_KEY, data.token);
       toast('口令已修改', 'ok');
-      $('#pwOld').value = $('#pwNew').value = $('#pwConfirm').value = '';
+      oldEl.value = newEl.value = confirmEl.value = '';
     }).catch(function (err) { toast(err.message, 'err'); });
   }
 }
 
-function runPortCheck(port) {
+function runPortCheck(port, resultEl) {
   if (!port) { toast('请输入端口号', 'err'); return; }
   api('/api/port-check', { params: { port: port } }).then(function (data) {
-    $('#portResult').innerHTML = '<span class="tag ' + (data.free ? 'ok' : (data.is_current ? '' : 'danger')) + '">' +
+    if (!resultEl) return;
+    resultEl.innerHTML = '<span class="tag ' + (data.free ? 'ok' : (data.is_current ? '' : 'danger')) + '">' +
       (data.free ? '可用' : (data.is_current ? '本应用占用' : '已被占用')) + '</span> ' + esc(data.message);
   }).catch(function (err) { toast(err.message, 'err'); });
 }
@@ -3308,7 +3979,7 @@ function promptNewFolder() {
       if (input) input.focus();
       wrapper.addEventListener('click', function (event) {
         if (!event.target.closest('[data-nf="ok"]')) return;
-        var name = $('#nfName').value.trim();
+        var name = $('#nfName', wrapper).value.trim();
         if (!name) { toast('请输入文件夹名称', 'err'); return; }
         api('/api/folders', { method: 'POST', body: { account_id: state.target.accountId, name: name } })
           .then(function () { closeModal(); toast('已创建', 'ok'); reload().catch(function () { }); })
@@ -3336,7 +4007,7 @@ function promptRenameFolder() {
           .then(function () {
             closeModal();
             toast('文件夹已重命名', 'ok');
-            reload().then(function () { if (state.view === 'mail') renderMail(); });
+            reload().then(function () { if ($('#listBody')) renderMail(); });
           })
           .catch(function (err) { toast(err.message, 'err'); });
       });
@@ -3361,7 +4032,7 @@ function promptDeleteFolder() {
       }
       state.selection = {};
       state.target = { accountId: cur.account_id, folderId: null, kind: 'inbox' };
-      reload().then(function () { if (state.view === 'mail') renderMail(); });
+      reload().then(function () { if ($('#listBody')) renderMail(); });
     }).catch(function (err) { toast(err.message, 'err'); });
   });
 }
@@ -3381,7 +4052,7 @@ function promptEmptyFolder() {
       }
       state.selection = {};
       state.page = 1;
-      reload().then(function () { if (state.view === 'mail') loadMessages(); });
+      reload().then(function () { if ($('#listBody')) loadMessages(); });
     }).catch(function (err) { toast(err.message, 'err'); });
   });
 }
@@ -3393,21 +4064,48 @@ function bindEvents() {
   $('#sidebar').addEventListener('click', onSidebarClick);
   $('#btnSidebar').addEventListener('click', toggleSidebar);
   $('#sideBackdrop').addEventListener('click', closeSidebar);
-  $('#listPane').addEventListener('click', function (event) {
-    if (state.view === 'mail') onListPaneClick(event);
-    else if (state.view === 'contacts') onContactsClick(event);
-    else if (state.view === 'accounts') onAccountsClick(event);
-    else if (state.view === 'logs') {
-      if (event.target.closest('[data-act="log-refresh"]')) loadLogs();
-    } else if (state.view === 'tools') onToolsClick(event);
+
+  var tabBar = $('#tabBar');
+  if (tabBar) {
+    tabBar.addEventListener('click', function (event) {
+      var closeBtn = event.target.closest('[data-tab-close]');
+      if (closeBtn) {
+        event.stopPropagation();
+        requestCloseWorkTab(closeBtn.dataset.tabClose);
+        return;
+      }
+      var actBtn = event.target.closest('[data-tab-act]');
+      if (actBtn) {
+        if (actBtn.dataset.tabAct === 'new-compose') openCompose({});
+        else if (actBtn.dataset.tabAct === 'close-others') closeAllClosableTabs(activeTabId === 'mail' ? 'mail' : activeTabId);
+        return;
+      }
+      var tabEl = event.target.closest('[data-tab-id]');
+      if (tabEl) activateWorkTab(tabEl.dataset.tabId);
+    });
+    tabBar.addEventListener('auxclick', function (event) {
+      if (event.button !== 1) return;
+      var tabEl = event.target.closest('[data-tab-id]');
+      if (!tabEl || tabEl.dataset.tabPinned === '1') return;
+      event.preventDefault();
+      requestCloseWorkTab(tabEl.dataset.tabId);
+    });
+  }
+
+  $('#listPane').addEventListener('click', onListPaneClick);
+  $('#listPane').addEventListener('auxclick', function (event) {
+    if (event.button !== 1) return;
+    if (event.target.closest('input,button')) return;
+    var row = event.target.closest('.msg-row');
+    if (!row) return;
+    event.preventDefault();
+    openMessageInTab(Number(row.dataset.id));
   });
   $('#listPane').addEventListener('keydown', function (event) {
-    if (event.key === 'Enter' && event.target.id === 'searchInput') { event.preventDefault(); doSearch(); }
-    if (event.key === 'Enter' && event.target.id === 'contactSearch') { event.preventDefault(); state.contactQuery = event.target.value.trim(); loadContacts(); }
-  });
-  $('#listPane').addEventListener('change', function (event) {
-    if (event.target.id === 'contactGroup') loadContacts();
-    if (event.target.id === 'contactFile') importContactsFile(event.target.files[0]);
+    if (event.key === 'Enter' && event.target.id === 'searchInput') {
+      event.preventDefault();
+      doSearch();
+    }
   });
   $('#readPane').addEventListener('click', onReaderClick);
   $$('.view-btn').forEach(function (btn) {
@@ -3418,7 +4116,7 @@ function bindEvents() {
   $('#btnLogout').addEventListener('click', doLogout);
   $('#btnSyncAll').addEventListener('click', function () {
     syncCurrent();
-    if (state.view === 'accounts') setTimeout(function () { reload().then(renderAccounts); }, 1200);
+    setTimeout(function () { reload().then(refreshAccountsTab); }, 1200);
   });
   $('#modalRoot').addEventListener('click', function (event) {
     if (event.target.closest('[data-act="close-modal"]')) requestCloseModal();

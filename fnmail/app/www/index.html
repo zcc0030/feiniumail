@@ -61,8 +61,13 @@
     <div id="sideBackdrop" class="side-backdrop"></div>
     <aside class="sidebar" id="sidebar"></aside>
     <main class="main" id="main">
-      <section class="pane-list" id="listPane"></section>
-      <section class="pane-read" id="readPane"></section>
+      <div class="tab-bar" id="tabBar" role="tablist" aria-label="工作区标签页"></div>
+      <div class="tab-panels" id="tabPanels">
+        <div class="tab-panel is-active" id="mailTabPanel" data-tab-panel="mail">
+          <section class="pane-list" id="listPane"></section>
+          <section class="pane-read" id="readPane"></section>
+        </div>
+      </div>
     </main>
   </div>
 </div>

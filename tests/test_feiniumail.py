@@ -634,11 +634,14 @@ class TestHttpApiEndToEnd(unittest.TestCase):
         )
         self.assertEqual(st_416, 416)
 
-        # 6. 首屏无阻塞脚本、静态资源 Gzip 压缩与零拷贝 HEAD
+        # 6. 首屏无阻塞脚本、多标签工作区骨架、静态资源 Gzip 压缩与零拷贝 HEAD
         st_idx, _, idx_bytes = self._req("GET", "/", raw_resp=True)
         self.assertEqual(st_idx, 200)
         idx_html = idx_bytes.decode("utf-8")
         self.assertNotIn('<script src="/file-viewer/flyfish-viewer.iife.js', idx_html)
+        self.assertIn('id="tabBar"', idx_html)
+        self.assertIn('id="tabPanels"', idx_html)
+        self.assertIn('id="mailTabPanel"', idx_html)
 
         st_js, js_hdrs, js_gz = self._req(
             "GET", "/app.js", headers={"Accept-Encoding": "gzip, deflate"}, raw_resp=True
@@ -760,6 +763,167 @@ console.log('OK');
 """ % json.dumps(app_js)
         out = subprocess.check_output(["node", "-e", script], text=True).strip()
         self.assertEqual(out, "OK")
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 未安装，跳过多标签工作区逻辑校验")
+    def test_frontend_multitab_workspace_isolation_via_node(self):
+        import subprocess
+
+        preview_js = os.path.join(REPO_ROOT, "fnmail", "app", "www", "preview.js")
+        app_js = os.path.join(REPO_ROOT, "fnmail", "app", "www", "app.js")
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+function makeClassList(el) {
+  return {
+    _set: new Set((el.className || '').split(/\s+/).filter(Boolean)),
+    _sync() { el.className = Array.from(this._set).join(' '); },
+    add(c) { this._set.add(c); this._sync(); },
+    remove(c) { this._set.delete(c); this._sync(); },
+    toggle(c, force) {
+      const on = force !== undefined ? !!force : !this._set.has(c);
+      if (on) this._set.add(c); else this._set.delete(c);
+      this._sync();
+      return on;
+    },
+    contains(c) { return this._set.has(c); }
+  };
+}
+
+function makeEl(tag, id) {
+  const el = {
+    tagName: String(tag || 'div').toUpperCase(),
+    id: id || '',
+    className: '',
+    dataset: {},
+    attrs: {},
+    style: {},
+    children: [],
+    parentNode: null,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    checked: false,
+    scrollHeight: 24,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] || null; },
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+    },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === '.preview-stage') return makeEl('div');
+      return null;
+    },
+    querySelectorAll() { return []; },
+    cloneNode() { return makeEl(this.tagName); }
+  };
+  el.classList = makeClassList(el);
+  return el;
+}
+
+const byId = {
+  tabBar: makeEl('div', 'tabBar'),
+  tabPanels: makeEl('div', 'tabPanels'),
+  mailTabPanel: makeEl('div', 'mailTabPanel'),
+  sidebar: makeEl('aside', 'sidebar')
+};
+byId.tabPanels.appendChild(byId.mailTabPanel);
+
+let destroyedCount = 0;
+const win = {
+  self: 1,
+  top: 1,
+  isSecureContext: true,
+  __FNMAIL_VERSION__: '1.1.1',
+  getComputedStyle: () => ({ lineHeight: '20px', paddingTop: '4px', paddingBottom: '4px', borderTopWidth: '1px', borderBottomWidth: '1px' }),
+  getSelection: () => null,
+  FnmailFileViewer: {
+    assetOptions: {},
+    mountViewer: () => ({ destroy() { destroyedCount++; } })
+  }
+};
+
+const doc = {
+  title: '',
+  head: makeEl('head'),
+  body: makeEl('body'),
+  addEventListener() {},
+  createElement: (tag) => makeEl(tag),
+  querySelector: (sel) => (sel.startsWith('#') ? (byId[sel.slice(1)] || null) : null),
+  querySelectorAll: () => []
+};
+
+const ctx = {
+  localStorage: { getItem: () => '', setItem: () => {}, removeItem: () => {} },
+  document: doc,
+  window: win,
+  location: { origin: 'http://127.0.0.1:7300' },
+  URL: URL,
+  Promise: Promise,
+  JSON: JSON,
+  setTimeout: setTimeout,
+  clearTimeout: clearTimeout
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
+vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
+
+(async () => {
+  ctx.initWorkTabs();
+  if (ctx.workTabs.length !== 1 || ctx.workTabs[0].id !== 'mail' || !ctx.workTabs[0].pinned) {
+    throw new Error('Pinned mail tab missing');
+  }
+
+  // 打开两个独立标签页 + 一个去重草稿标签页 + 一个附件在线预览标签页
+  const t1 = win.FnmailTabs.open({ icon: '✏️', title: '写信：项目A', cls: 'compose-tab', html: '<div>A</div>' });
+  const t2 = win.FnmailTabs.open({ icon: '✏️', title: '写信：项目B', cls: 'compose-tab', html: '<div>B</div>' });
+  const d1 = win.FnmailTabs.open({ key: 'compose-draft:88', icon: '✏️', title: '编辑草稿', html: '<div>D</div>' });
+  const d2 = win.FnmailTabs.open({ key: 'compose-draft:88', icon: '✏️', title: '编辑草稿', html: '<div>D</div>' });
+  if (!d2.reused || d1.id !== d2.id) {
+    throw new Error('Draft tab deduplication failed');
+  }
+  if (ctx.workTabs.length !== 4) {
+    throw new Error('Expected 4 tabs, got ' + ctx.workTabs.length);
+  }
+
+  // 附件预览进多标签页，重复打开同一附件自动激活已有标签并在关闭时销毁 viewer
+  win.FnmailPreview.open({ name: 'report.pdf', url: '/api/messages/9/parts/1?inline=1&_mt=t', downloadUrl: '/dl' });
+  win.FnmailPreview.open({ name: 'report.pdf', url: '/api/messages/9/parts/1?inline=1&_mt=t', downloadUrl: '/dl' });
+  if (ctx.workTabs.length !== 5) {
+    throw new Error('Preview tab deduplication failed, count=' + ctx.workTabs.length);
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  const previewTab = win.FnmailTabs.findByKey('preview:/api/messages/9/parts/1?inline=1&_mt=t');
+  if (!previewTab || !previewTab.panel.classList.contains('is-active')) {
+    throw new Error('Preview tab should be active');
+  }
+  if (t1.panel.classList.contains('is-active') || t2.panel.classList.contains('is-active')) {
+    throw new Error('Other compose tabs must be inactive while preview tab is active');
+  }
+
+  win.FnmailTabs.close(previewTab.id);
+  if (destroyedCount !== 1) {
+    throw new Error('Expected viewer.destroy() once on tab close, got ' + destroyedCount);
+  }
+  if (ctx.workTabs.length !== 4) {
+    throw new Error('Expected 4 tabs remaining after closing preview tab');
+  }
+
+  // 固定邮件主标签不可被关闭
+  win.FnmailTabs.close('mail');
+  if (!ctx.workTabs.some((t) => t.id === 'mail')) {
+    throw new Error('Pinned mail tab must never close');
+  }
+  console.log('MULTITAB_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+""" % (json.dumps(preview_js), json.dumps(app_js))
+        out = subprocess.check_output(["node", "-e", script], text=True).strip()
+        self.assertEqual(out, "MULTITAB_OK")
 
 
 if __name__ == "__main__":

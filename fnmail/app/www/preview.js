@@ -43,6 +43,12 @@
 
   function canPreview(name) { return !!kindOf(name); }
 
+  function escHtml(val) {
+    return String(val === null || val === undefined ? '' : val)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
   function el(tag, cls, text) {
     var node = document.createElement(tag);
     if (cls) node.className = cls;
@@ -89,34 +95,74 @@
     return viewerLoaderPromise;
   }
 
+  var KIND_ICONS = {
+    image: '🖼️',
+    media: '🎬',
+    pdf: '📕',
+    text: '📄',
+    doc: '📘',
+    docx: '📘',
+    sheet: '📊',
+    ppt: '📙',
+    pptx: '📙'
+  };
+
   function openPreview(info) {
     var name = info.name || '附件';
-    if (!canPreview(name)) {
-      toast('这种格式暂时没法在线预览，请下载或用 NAS 默认应用打开');
+    var kind = kindOf(name);
+    if (!kind) {
+      if (typeof toast === 'function') toast('这种格式暂时没法在线预览，请下载或用 NAS 默认应用打开');
       return;
+    }
+
+    var tabKey = 'preview:' + String(info.url || name);
+    if (window.FnmailTabs) {
+      var existing = window.FnmailTabs.findByKey(tabKey);
+      if (existing) {
+        window.FnmailTabs.activate(existing.id);
+        return;
+      }
     }
 
     var viewer = null;
     var closed = false;
-    var wrapper = openModal(
-      modalHeader('预览：' + name) +
-      '<div class="preview-stage"></div>' +
-      '<div class="modal-foot"><div class="spacer"></div>' +
-      '<a class="btn ghost" href="' + esc(info.downloadUrl) + '">下载</a>' +
-      '<button class="btn ghost" data-act="close-modal">关闭</button></div>',
-      {
-        wide: true,
-        cls: 'preview',
-        onClose: function () {
-          closed = true;
-          if (!viewer) return;
-          try { viewer.destroy(); } catch (e) { /* 忽略 */ }
-          viewer = null;
-        }
-      }
-    );
+    function cleanupViewer() {
+      closed = true;
+      if (!viewer) return;
+      try { viewer.destroy(); } catch (e) { /* 忽略 */ }
+      viewer = null;
+    }
 
-    var stage = wrapper.querySelector('.preview-stage');
+    var panel = null;
+    if (window.FnmailTabs) {
+      var opened = window.FnmailTabs.open({
+        key: tabKey,
+        icon: KIND_ICONS[kind] || '📄',
+        title: '预览：' + name,
+        cls: 'preview-tab',
+        html:
+          '<div class="work-page-head">' +
+          '  <h3 title="' + escHtml(name) + '">' + escHtml('预览：' + name) + '</h3>' +
+          '  <div class="spacer"></div>' +
+          '  <a class="btn small" href="' + escHtml(info.downloadUrl) + '">下载附件</a>' +
+          '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+          '</div>' +
+          '<div class="preview-stage"></div>',
+        onClose: cleanupViewer
+      });
+      panel = opened.panel;
+    } else {
+      panel = openModal(
+        modalHeader('预览：' + name) +
+        '<div class="preview-stage"></div>' +
+        '<div class="modal-foot"><div class="spacer"></div>' +
+        '<a class="btn ghost" href="' + escHtml(info.downloadUrl) + '">下载</a>' +
+        '<button class="btn ghost" data-act="close-modal">关闭</button></div>',
+        { wide: true, cls: 'preview', onClose: cleanupViewer }
+      );
+    }
+
+    var stage = panel.querySelector('.preview-stage');
     var loadingNode = null;
     if (!window.FnmailFileViewer) {
       loadingNode = el('div', 'preview-status', '正在按需加载预览引擎，首次打开可能需要几秒钟…');
