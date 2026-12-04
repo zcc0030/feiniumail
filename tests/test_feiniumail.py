@@ -1,0 +1,767 @@
+# -*- coding: utf-8 -*-
+"""FeiniuMail 核心模块与 HTTP API 端到端自动化测试套件（零第三方依赖，基于标准库 unittest）。"""
+import base64
+import gzip
+import http.client
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+from email.mime.application import MIMEApplication
+from email.mime.image import MIMEImage
+from email.mime.message import MIMEMessage
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from unittest import mock
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SERVER_DIR = os.path.join(REPO_ROOT, "fnmail", "app", "server")
+if SERVER_DIR not in sys.path:
+    sys.path.insert(0, SERVER_DIR)
+
+import blobstore  # noqa: E402
+import htmlsanitize  # noqa: E402
+import mailparser  # noqa: E402
+import mailsend  # noqa: E402
+import main as server_main  # noqa: E402
+import repo  # noqa: E402
+import security  # noqa: E402
+
+
+def make_test_context(base_dir, mailbox_dir=""):
+    data_dir = os.path.join(base_dir, "data")
+    etc_dir = os.path.join(base_dir, "etc")
+    app_dir = os.path.join(REPO_ROOT, "fnmail", "app")
+    log_file = os.path.join(base_dir, "fnmail.log")
+    os.makedirs(data_dir, exist_ok=True)
+    os.makedirs(etc_dir, exist_ok=True)
+    argv = [
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--data-dir",
+        data_dir,
+        "--etc-dir",
+        etc_dir,
+        "--app-dir",
+        app_dir,
+        "--log-file",
+        log_file,
+    ]
+    if mailbox_dir:
+        argv.extend(["--mailbox-dir", mailbox_dir])
+    args = server_main.parse_args(argv)
+    return server_main.AppContext(args)
+
+
+class TestSecurity(unittest.TestCase):
+    def test_password_hash_and_verify(self):
+        encoded = security.hash_password("CorrectHorse#2026")
+        self.assertTrue(encoded.startswith("scrypt$"))
+        self.assertTrue(security.verify_password("CorrectHorse#2026", encoded))
+        self.assertFalse(security.verify_password("WrongPassword", encoded))
+        self.assertFalse(security.verify_password("CorrectHorse#2026", ""))
+
+    def test_encrypt_decrypt_strict_integrity(self):
+        key = security.new_secret()
+        cipher = security.encrypt_str(key, "授权码-Abc123!@#")
+        self.assertTrue(cipher.startswith("v1$"))
+        self.assertEqual(security.decrypt_str(key, cipher), "授权码-Abc123!@#")
+
+        # 篡改密文尾部鉴权标签时必须抛出异常，绝不能静默返回损坏数据或原密文
+        tampered = cipher[:-2] + ("A" if cipher[-2] != "A" else "B") + cipher[-1]
+        with self.assertRaises(ValueError):
+            security.decrypt_str(key, tampered)
+
+    def test_session_and_scoped_media_ticket(self):
+        key = security.new_secret()
+        tok = security.issue_session(key, password_version=2, ttl=3600, now=1000)
+        self.assertIsNotNone(security.verify_session(key, tok, password_version=2, now=1500))
+        self.assertIsNone(security.verify_session(key, tok, password_version=3, now=1500))
+        self.assertIsNone(security.verify_session(key, tok, password_version=2, now=5000))
+
+        mt = security.issue_media_ticket(key, password_version=2, message_id=42, ttl=600, now=1000)
+        self.assertIsNotNone(security.verify_media_ticket(key, mt, password_version=2, message_id=42, now=1200))
+        # 跨邮件访问、改密后或过期后均须拒绝
+        self.assertIsNone(security.verify_media_ticket(key, mt, password_version=2, message_id=43, now=1200))
+        self.assertIsNone(security.verify_media_ticket(key, mt, password_version=3, message_id=42, now=1200))
+        self.assertIsNone(security.verify_media_ticket(key, mt, password_version=2, message_id=42, now=2000))
+        # 媒体票据绝不能通过常规会话校验
+        self.assertIsNone(security.verify_session(key, mt, password_version=2, now=1200))
+
+    def test_login_rate_limiter(self):
+        limiter = security.LoginRateLimiter(max_failures=3, window_sec=60, lockout_sec=120)
+        self.assertEqual(limiter.check("10.0.0.8", now=100), 0)
+        self.assertEqual(limiter.record_failure("10.0.0.8", now=101), 0)
+        self.assertEqual(limiter.record_failure("10.0.0.8", now=102), 0)
+        self.assertEqual(limiter.check("10.0.0.8", now=103), 0)
+        wait_sec = limiter.record_failure("10.0.0.8", now=104)
+        self.assertEqual(wait_sec, 120)
+        self.assertGreater(limiter.check("10.0.0.8", now=150), 0)
+        self.assertEqual(limiter.check("10.0.0.9", now=150), 0)
+        self.assertEqual(limiter.check("10.0.0.8", now=230), 0)
+        limiter.record_failure("10.0.0.8", now=231)
+        limiter.reset("10.0.0.8")
+        self.assertEqual(limiter.check("10.0.0.8", now=232), 0)
+
+
+class TestMailParserAndSanitizer(unittest.TestCase):
+    def test_nested_rfc822_preserved_as_eml_attachment(self):
+        inner = MIMEMultipart("mixed")
+        inner["From"] = "inner@example.com"
+        inner["To"] = "dest@example.com"
+        inner["Subject"] = "内部原始邮件主题"
+        inner.attach(MIMEText("这是嵌套邮件内部的正文，不应混入外层正文", "plain", "utf-8"))
+        inner_att = MIMEApplication(b"PDF-DATA", _subtype="pdf")
+        inner_att.add_header("Content-Disposition", "attachment", filename="inner.pdf")
+        inner.attach(inner_att)
+
+        outer = MIMEMultipart("mixed")
+        outer["From"] = "outer@example.com"
+        outer["To"] = "me@example.com"
+        outer["Subject"] = "转发：请查收原邮件"
+        outer["Date"] = "Thu, 01 Jan 2026 00:00:00 -0000"
+        outer.attach(MIMEText("外层正文说明", "plain", "utf-8"))
+        outer.attach(MIMEMessage(inner))
+        raw = outer.as_bytes()
+
+        parsed = mailparser.parse_message(raw)
+        # -0000 必须按 UTC 解析为 2026-01-01T00:00:00Z = 1767225600
+        self.assertEqual(parsed["date_ts"], 1767225600)
+        self.assertEqual(parsed["text"], "外层正文说明")
+        self.assertNotIn("内部的正文", parsed["text"])
+        self.assertEqual(len(parsed["attachments"]), 1)
+        att = parsed["attachments"][0]
+        self.assertEqual(att["content_type"], "message/rfc822")
+        self.assertTrue(att["filename"].endswith(".eml"))
+
+        extracted = mailparser.part_payload_safe(raw, att["part_index"])
+        self.assertIsNotNone(extracted)
+        self.assertIn(b"inner@example.com", extracted["data"])
+        inner_parsed = mailparser.parse_message(extracted["data"])
+        self.assertEqual(inner_parsed["subject"], "内部原始邮件主题")
+
+    def test_sanitizer_blocks_xss_and_css_escaped_tracking(self):
+        dirty = (
+            '<style>body { background: \\75\\72\\6c("https://track.example/bg.png"); }</style>'
+            '<div onclick="alert(1)" style="position:fixed;top:0;background-image:u\\0072l(https://track.example/div.gif)">'
+            '<script>window.pwn=1</script>'
+            '<a href="javascript:alert(2)">bad</a>'
+            '<a href="https://safe.example">good</a>'
+            '<img src="https://track.example/pixel.png">'
+            "</div>"
+        )
+        frag, remote = htmlsanitize.sanitize_mail_html(dirty, allow_images=False)
+        self.assertNotIn("<script", frag.lower())
+        self.assertNotIn("onclick", frag.lower())
+        self.assertNotIn("javascript:", frag.lower())
+        self.assertNotIn("track.example/bg.png", frag.lower())
+        self.assertNotIn("track.example/div.gif", frag.lower())
+        self.assertNotIn('src="https://track.example/pixel.png"', frag.lower())
+        self.assertIn('data-fnmail-remote="https://track.example/pixel.png"', frag)
+        self.assertEqual(len(remote), 1)
+
+        quote_frag, _ = htmlsanitize.sanitize_mail_html(dirty, allow_images=False, for_quote=True)
+        self.assertNotIn("<style", quote_frag.lower())
+        self.assertNotIn("position:fixed", quote_frag.replace(" ", "").lower())
+        self.assertIn("good", quote_frag)
+
+
+class TestBlobStoreAndRepo(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fnmail_test_")
+        self.shared_box = os.path.join(self.tmp, "shared_mailbox")
+        os.makedirs(self.shared_box, exist_ok=True)
+        self.ctx = make_test_context(self.tmp, mailbox_dir=self.shared_box)
+
+    def tearDown(self):
+        try:
+            self.ctx.db.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_blobstore_date_dir_collision_and_legacy_migration(self):
+        # 2025-05-15 12:00:00 UTC -> 1747310400
+        ts = 1747310400
+        rel1 = self.ctx.blobs.save_eml(1, "inbox", 10, "same-uid-key", b"First Raw Email", stamp=ts, prefix="m")
+        rel2 = self.ctx.blobs.save_eml(1, "inbox", 10, "same-uid-key", b"Second Distinct Email", stamp=ts, prefix="m")
+        rel1_dup = self.ctx.blobs.save_eml(1, "inbox", 10, "same-uid-key", b"First Raw Email", stamp=ts, prefix="m")
+
+        self.assertIn("/2025-05/", rel1.replace("\\", "/"))
+        self.assertEqual(rel1, rel1_dup)
+        self.assertNotEqual(rel1, rel2)
+        self.assertEqual(self.ctx.blobs.read(rel1), b"First Raw Email")
+        self.assertEqual(self.ctx.blobs.read(rel2), b"Second Distinct Email")
+
+        # 模拟旧版 $PKGVAR/mailbox 迁移到共享归档目录
+        legacy_dir = os.path.join(self.ctx.data_dir, "mailbox")
+        legacy_store = blobstore.BlobStore(legacy_dir)
+        legacy_rel = legacy_store.save_eml(2, "inbox", 20, "legacy-1", b"Legacy Mail Content", stamp=ts)
+        moved = self.ctx.blobs.migrate_from(legacy_dir)
+        self.assertEqual(moved, 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.shared_box, legacy_rel)))
+        self.assertEqual(self.ctx.blobs.read(legacy_rel), b"Legacy Mail Content")
+
+    def test_transactions_tombstones_trash_uidvalidity_and_search(self):
+        acc_id = repo.create_account(
+            self.ctx,
+            {
+                "name": "测试邮箱",
+                "email": "user@example.com",
+                "protocol": "imap",
+                "in_host": "imap.example.com",
+                "in_port": 993,
+                "in_password": "secret-password",
+                "out_host": "smtp.example.com",
+                "out_port": 465,
+            },
+        )
+
+        # 验证事务回滚
+        with self.assertRaises(RuntimeError):
+            with self.ctx.db.transaction():
+                repo.create_contact(self.ctx, {"name": "回滚联系人", "email": "rollback@example.com"})
+                raise RuntimeError("boom")
+        self.assertEqual(len(repo.list_contacts(self.ctx, query="rollback@example.com")), 0)
+
+        # 验证损坏密文严格报错而非回退成 v1$ 明文
+        self.ctx.db.execute("UPDATE accounts SET out_password = ? WHERE id = ?", ("v1$corrupted_tag_data_here_1234567890", acc_id))
+        corrupted_acc = repo.get_account(self.ctx, acc_id)
+        with self.assertRaises(ValueError):
+            repo.decrypt_secret(self.ctx, corrupted_acc["out_password"], strict=True)
+        repo.update_account(self.ctx, acc_id, {"out_password": "valid-smtp-password"})
+
+        # 验证远端同名自定义文件夹与系统收件箱不冲突
+        inbox = repo.find_folder(self.ctx, acc_id, kind="inbox")
+        custom_dup = repo.ensure_remote_custom_folder(self.ctx, acc_id, "收件箱", "Custom/收件箱")
+        self.assertNotEqual(inbox["id"], custom_dup["id"])
+        self.assertEqual(repo.find_folder_by_remote(self.ctx, acc_id, "Custom/收件箱")["id"], custom_dup["id"])
+
+        # 存入一封带长正文、抄送人和附件的邮件，验证全文/抄送/附件名检索
+        long_body = ("普通前缀内容 " * 60) + "深层关键字_OMEGA_9921"
+        msg = MIMEMultipart("mixed")
+        msg["From"] = "Alice <alice@example.com>"
+        msg["To"] = "user@example.com"
+        msg["Cc"] = "Carol <carol_cc@example.org>"
+        msg["Subject"] = "项目周报"
+        msg["Message-ID"] = "<msg-100@example.com>"
+        msg.attach(MIMEText(long_body, "plain", "utf-8"))
+        att = MIMEApplication(b"XLSX-BYTES", _subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        att.add_header("Content-Disposition", "attachment", filename=("utf-8", "", "2026年度预算表.xlsx"))
+        msg.attach(att)
+        raw = msg.as_bytes()
+        parsed = mailparser.parse_message(raw)
+
+        fkey = repo.remote_folder_key("imap", inbox)
+        repo.update_folder_uid_validity(self.ctx, acc_id, inbox["id"], fkey, "6001")
+        mid, created = repo.store_message(
+            self.ctx, acc_id, inbox["id"], "inbox", "100", parsed, raw, is_read=0
+        )
+        self.assertTrue(created)
+        repo.record_synced_uid(self.ctx, acc_id, fkey, "100", "6001")
+
+        self.assertEqual(repo.list_messages(self.ctx, account_id=acc_id, query="OMEGA_9921")["total"], 1)
+        self.assertEqual(repo.list_messages(self.ctx, account_id=acc_id, query="carol_cc@example.org")["total"], 1)
+        self.assertEqual(repo.list_messages(self.ctx, account_id=acc_id, query="2026年度预算表")["total"], 1)
+
+        # 普通删除 -> 移入「已删除」回收站，原文件夹墓碑仍保留（防止同步重收）
+        repo.delete_message(self.ctx, mid, purge=False)
+        moved_row = repo.get_message(self.ctx, mid)
+        trash = repo.find_folder(self.ctx, acc_id, kind="trash")
+        self.assertEqual(moved_row["folder_id"], trash["id"])
+        self.assertEqual(moved_row["uid"], "")
+        self.assertIn("100", repo.message_uid_index(self.ctx, acc_id, inbox["id"], folder_key=fkey))
+
+        # 在回收站彻底删除 -> 物理移除，但远端墓碑依然保留
+        eml_path = moved_row["eml_path"]
+        repo.delete_message(self.ctx, mid, purge=True)
+        self.assertIsNone(repo.get_message(self.ctx, mid))
+        self.assertIsNone(self.ctx.blobs.read(eml_path))
+        self.assertIn("100", repo.message_uid_index(self.ctx, acc_id, inbox["id"], folder_key=fkey))
+
+        # 当 IMAP UIDVALIDITY 改变时，旧 UID 墓碑必须自动清空以允许重新同步新序列
+        changed = repo.update_folder_uid_validity(self.ctx, acc_id, inbox["id"], fkey, "6002")
+        self.assertTrue(changed)
+        self.assertEqual(len(repo.message_uid_index(self.ctx, acc_id, inbox["id"], folder_key=fkey)), 0)
+
+        # 验证通讯录分组返回真实非 0 ID，支持重命名与删除
+        gid = repo.create_group(self.ctx, "核心客户")
+        repo.create_contact(self.ctx, {"name": "王经理", "email": "wang@client.com", "groups": ["核心客户"]})
+        groups = repo.list_groups(self.ctx)
+        target_grp = [g for g in groups if g["name"] == "核心客户"][0]
+        self.assertEqual(target_grp["id"], gid)
+        self.assertGreater(target_grp["id"], 0)
+        self.assertTrue(repo.rename_group(self.ctx, target_grp["id"], "战略客户"))
+        self.assertIn("战略客户", repo.list_contacts(self.ctx, query="wang@client.com")[0]["groups"])
+
+
+class TestMailSendAndDrafts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fnmail_send_")
+        self.ctx = make_test_context(self.tmp)
+        self.acc_id = repo.create_account(
+            self.ctx,
+            {
+                "name": "发信测试",
+                "email": "sender@example.com",
+                "display_name": "测试发件人",
+                "protocol": "imap",
+                "in_host": "imap.example.com",
+                "in_port": 993,
+                "in_password": "pw123",
+                "out_host": "smtp.example.com",
+                "out_port": 465,
+                "out_use_in_auth": True,
+            },
+        )
+
+    def tearDown(self):
+        try:
+            self.ctx.db.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_empty_recipient_draft_and_ref_attachment_roundtrip(self):
+        saved = mailsend.save_draft(
+            self.ctx,
+            self.acc_id,
+            {
+                "to": [],
+                "cc": [],
+                "bcc": ["secret@example.org"],
+                "subject": "未填收件人的草稿",
+                "html": "<p>草稿正文</p>",
+                "attachments": [
+                    {
+                        "filename": "说明文档.txt",
+                        "content_type": "text/plain",
+                        "data": base64.b64encode("附件内容123".encode("utf-8")).decode("ascii"),
+                    }
+                ],
+            },
+        )
+        detail = server_main.message_detail(self.ctx, saved["message_id"])
+        # 空收件人草稿不能错误填入发件人自己的邮箱
+        self.assertEqual(detail["to"], [])
+        self.assertEqual(len(detail["draft"]["attachments"]), 1)
+
+        # 使用本地引用继续保存草稿，验证附件不丢失
+        resaved = mailsend.save_draft(
+            self.ctx,
+            self.acc_id,
+            {
+                "to": ['"Doe, Jane" <jane@example.com>'],
+                "cc": [],
+                "bcc": ["secret@example.org"],
+                "subject": "继续编辑后的草稿",
+                "html": "<p>更新后的草稿</p>",
+                "attachments": detail["draft"]["attachments"],
+            },
+            draft_id=saved["message_id"],
+        )
+        self.assertIsNone(repo.get_message(self.ctx, saved["message_id"]))
+        detail2 = server_main.message_detail(self.ctx, resaved["message_id"])
+        self.assertEqual(detail2["to"][0]["addr"], "jane@example.com")
+        self.assertEqual(detail2["to"][0]["name"], "Doe, Jane")
+        self.assertEqual(len(detail2["attachments"]), 1)
+
+        # 模拟 SMTP 发送：验证网络字节流不含 Bcc 头、正文中的 Bcc: 字样不被误删、且本地已发送保留 Bcc 记录
+        captured = {}
+
+        class FakeSMTP(object):
+            def sendmail(self, from_addr, rcpts, msg_bytes):
+                captured["from"] = from_addr
+                captured["rcpts"] = rcpts
+                captured["raw"] = msg_bytes
+                return {}
+
+            def quit(self):
+                pass
+
+        body_with_bcc_line = "第一行正文\r\nBcc: 这是一行正文里的说明文字，绝不能被当成邮件头删掉\r\n最后一行"
+        with mock.patch.object(mailsend, "_smtp_connect", return_value=FakeSMTP()):
+            send_res = mailsend.send_mail(
+                self.ctx,
+                self.acc_id,
+                {
+                    "to": ['"Doe, Jane" <jane@example.com>'],
+                    "cc": ["cc@example.com"],
+                    "bcc": ["hidden_bcc@example.com"],
+                    "subject": "正式发送中文主题",
+                    "text": body_with_bcc_line,
+                    "attachments": detail2["draft"]["attachments"],
+                },
+            )
+
+        self.assertIn("hidden_bcc@example.com", captured["rcpts"])
+        header_blob = captured["raw"].split(b"\r\n\r\n", 1)[0]
+        self.assertNotIn(b"hidden_bcc@example.com", header_blob)
+        self.assertNotIn(b"\nBcc:", b"\n" + header_blob)
+
+        wire_parsed = mailparser.parse_message(captured["raw"])
+        self.assertIn("Bcc: 这是一行正文里的说明文字", wire_parsed["text"])
+        self.assertEqual(len(wire_parsed["attachments"]), 1)
+        att_payload = mailparser.part_payload_safe(captured["raw"], wire_parsed["attachments"][0]["part_index"])
+        self.assertEqual(att_payload["data"].decode("utf-8"), "附件内容123")
+
+        sent_detail = server_main.message_detail(self.ctx, send_res["message_id"])
+        self.assertEqual(sent_detail["bcc"][0]["addr"], "hidden_bcc@example.com")
+
+
+class TestHttpApiEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fnmail_http_")
+        self.ctx = make_test_context(self.tmp)
+
+        class BoundHandler(server_main.Handler):
+            pass
+
+        BoundHandler.ctx = self.ctx
+        self.server = server_main.Server(("127.0.0.1", 0), BoundHandler, self.ctx)
+        self.port = self.server.server_address[1]
+        self.ctx.port = self.port
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+        except Exception:
+            pass
+        try:
+            self.ctx.db.close()
+        except Exception:
+            pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _req(self, method, path, body=None, headers=None, raw_resp=False):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = dict(headers or {})
+        payload = body
+        if isinstance(body, dict):
+            payload = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        status = resp.status
+        conn.close()
+        if raw_resp:
+            return status, resp_headers, data
+        return status, resp_headers, (json.loads(data.decode("utf-8")) if data else {})
+
+    def test_end_to_end_security_csp_draft_preservation_and_http_perf(self):
+        # 1. 未鉴权时 /api/port-check 必须拒绝访问
+        st, _, _ = self._req("GET", "/api/port-check?port=7300")
+        self.assertEqual(st, 428)
+
+        # 2. 跨站表单 CSRF 防护：无 JSON Content-Type / 防伪头或跨域 Origin 均拒绝
+        st, _, _ = self._req(
+            "POST",
+            "/api/session/setup",
+            body=b"password=123456",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 403)
+
+        st, _, _ = self._req(
+            "POST",
+            "/api/session/setup",
+            body={"password": "AdminPass!234"},
+            headers={"Origin": "http://evil.attacker.com", "Host": "127.0.0.1:%d" % self.port},
+        )
+        self.assertEqual(st, 403)
+
+        # 3. 正常初始化口令 + 验证登录防暴力破解限流
+        st, _, setup_data = self._req("POST", "/api/session/setup", body={"password": "AdminPass!234"})
+        self.assertEqual(st, 200)
+        token = setup_data["token"]
+        auth_headers = {"Authorization": "Bearer " + token}
+
+        for _ in range(7):
+            st_fail, _, _ = self._req("POST", "/api/session/login", body={"password": "wrong"})
+            self.assertEqual(st_fail, 401)
+        st_8th, _, _ = self._req("POST", "/api/session/login", body={"password": "wrong"})
+        self.assertEqual(st_8th, 429)
+        st_locked, _, _ = self._req("POST", "/api/session/login", body={"password": "AdminPass!234"})
+        self.assertEqual(st_locked, 429)
+        self.ctx.login_limiter.reset("127.0.0.1")
+
+        # 4. 创建账号，验证发信失败时原草稿不会被提前删除
+        st, _, acc_res = self._req(
+            "POST",
+            "/api/accounts",
+            body={
+                "name": "主邮箱",
+                "email": "me@example.com",
+                "protocol": "imap",
+                "in_host": "imap.example.com",
+                "out_host": "smtp.example.com",
+                "in_password": "secret",
+                "sync_enabled": False,
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(st, 200)
+        acc_id = acc_res["id"]
+
+        st, _, draft_res = self._req(
+            "POST",
+            "/api/drafts",
+            body={
+                "account_id": acc_id,
+                "to": ["friend@example.com"],
+                "subject": "重要草稿不可丢失",
+                "html": "<p>草稿内容</p>",
+                "attachments": [
+                    {
+                        "filename": "keep.txt",
+                        "content_type": "text/plain",
+                        "data": base64.b64encode(b"IMPORTANT_DRAFT_ATTACHMENT").decode("ascii"),
+                    }
+                ],
+            },
+            headers=auth_headers,
+        )
+        self.assertEqual(st, 200)
+        draft_id = draft_res["message_id"]
+
+        with mock.patch.object(mailsend, "send_mail", side_effect=mailsend.SendError("模拟 SMTP 连接超时")):
+            st_send, _, _ = self._req(
+                "POST",
+                "/api/messages/send",
+                body={
+                    "account_id": acc_id,
+                    "draft_id": draft_id,
+                    "to": ["friend@example.com"],
+                    "subject": "重要草稿不可丢失",
+                    "html": "<p>草稿内容</p>",
+                },
+                headers=auth_headers,
+            )
+        self.assertEqual(st_send, 400)
+        # 草稿与原附件必须完好无损
+        st_get_draft, _, draft_check = self._req("GET", "/api/messages/%d" % draft_id, headers=auth_headers)
+        self.assertEqual(st_get_draft, 200)
+        self.assertEqual(len(draft_check["message"]["attachments"]), 1)
+
+        # 5. 验证 HTML 正文 CSP、短效单邮件媒体票据隔离、恶意 HTML 附件防 XSS 以及音视频 Range 分片
+        inbox = repo.find_folder(self.ctx, acc_id, kind="inbox")
+        rich = MIMEMultipart("mixed")
+        rich["From"] = "sender@example.org"
+        rich["To"] = "me@example.com"
+        rich["Subject"] = "安全与流媒体测试"
+        html_part = MIMEText(
+            '<div>安全正文<script>evil()</script><img src="cid:img001"><img src="https://remote.example/t.png"></div>',
+            "html",
+            "utf-8",
+        )
+        rich.attach(html_part)
+        inline_img = MIMEImage(b"\x89PNG\r\n\x1a\nINLINE_IMG", _subtype="png")
+        inline_img.add_header("Content-ID", "<img001>")
+        rich.attach(inline_img)
+        xss_att = MIMEText("<script>alert(document.cookie)</script>", "html", "utf-8")
+        xss_att.add_header("Content-Disposition", "attachment", filename="trap.html")
+        rich.attach(xss_att)
+        video_bytes = b"0123456789ABCDEFGHIJ"
+        video_att = MIMEApplication(video_bytes, _subtype="mp4")
+        video_att.set_type("video/mp4")
+        video_att.add_header("Content-Disposition", "attachment", filename="clip.mp4")
+        rich.attach(video_att)
+
+        raw_rich = rich.as_bytes()
+        parsed_rich = mailparser.parse_message(raw_rich)
+        msg_id, _ = repo.store_message(self.ctx, acc_id, inbox["id"], "inbox", "u-rich", parsed_rich, raw_rich)
+
+        st, _, detail_res = self._req("GET", "/api/messages/%d" % msg_id, headers=auth_headers)
+        self.assertEqual(st, 200)
+        mt = detail_res["message"]["media_token"]
+        self.assertNotEqual(mt, token)
+
+        # 仅凭 _mt 票据即可读取本邮件正文，且带严格 CSP、不含全局 _t=
+        st_body, body_hdrs, body_bytes = self._req(
+            "GET", "/api/messages/%d/body?_mt=%s" % (msg_id, mt), raw_resp=True
+        )
+        self.assertEqual(st_body, 200)
+        self.assertIn("default-src 'none'", body_hdrs.get("content-security-policy", ""))
+        body_html = body_bytes.decode("utf-8")
+        self.assertNotIn("<script", body_html.lower())
+        self.assertIn("_mt=", body_html)
+        self.assertNotIn("_t=", body_html)
+
+        # 同一张 _mt 票据绝不能访问其他邮件（如草稿 draft_id）或普通管理接口
+        st_cross, _, _ = self._req("GET", "/api/messages/%d/body?_mt=%s" % (draft_id, mt), raw_resp=True)
+        self.assertEqual(st_cross, 401)
+        st_api, _, _ = self._req("GET", "/api/accounts?_mt=%s" % mt)
+        self.assertEqual(st_api, 401)
+
+        # 恶意 HTML 附件即使请求 ?inline=1 也必须强制 attachment + application/octet-stream + sandbox CSP
+        atts_by_name = {a["filename"]: a for a in detail_res["message"]["attachments"]}
+        trap_idx = atts_by_name["trap.html"]["part_index"]
+        st_trap, trap_hdrs, _ = self._req(
+            "GET", "/api/messages/%d/parts/%d?inline=1&_mt=%s" % (msg_id, trap_idx, mt), raw_resp=True
+        )
+        self.assertEqual(st_trap, 200)
+        self.assertTrue(trap_hdrs.get("content-disposition", "").startswith("attachment;"))
+        self.assertEqual(trap_hdrs.get("content-type"), "application/octet-stream")
+        self.assertIn("sandbox", trap_hdrs.get("content-security-policy", ""))
+
+        # 视频附件支持 inline 预览及 HTTP Range 206 分片响应与 416 越界保护
+        vid_idx = atts_by_name["clip.mp4"]["part_index"]
+        st_range, range_hdrs, range_data = self._req(
+            "GET",
+            "/api/messages/%d/parts/%d?inline=1&_mt=%s" % (msg_id, vid_idx, mt),
+            headers={"Range": "bytes=4-9"},
+            raw_resp=True,
+        )
+        self.assertEqual(st_range, 206)
+        self.assertEqual(range_data, b"456789")
+        self.assertEqual(range_hdrs.get("content-range"), "bytes 4-9/%d" % len(video_bytes))
+
+        st_416, _, _ = self._req(
+            "GET",
+            "/api/messages/%d/parts/%d?inline=1&_mt=%s" % (msg_id, vid_idx, mt),
+            headers={"Range": "bytes=9999-"},
+            raw_resp=True,
+        )
+        self.assertEqual(st_416, 416)
+
+        # 6. 首屏无阻塞脚本、静态资源 Gzip 压缩与零拷贝 HEAD
+        st_idx, _, idx_bytes = self._req("GET", "/", raw_resp=True)
+        self.assertEqual(st_idx, 200)
+        idx_html = idx_bytes.decode("utf-8")
+        self.assertNotIn('<script src="/file-viewer/flyfish-viewer.iife.js', idx_html)
+
+        st_js, js_hdrs, js_gz = self._req(
+            "GET", "/app.js", headers={"Accept-Encoding": "gzip, deflate"}, raw_resp=True
+        )
+        self.assertEqual(st_js, 200)
+        self.assertEqual(js_hdrs.get("content-encoding"), "gzip")
+        self.assertTrue(js_hdrs.get("content-type", "").startswith("text/javascript"))
+        raw_js = gzip.decompress(js_gz)
+        self.assertGreater(len(raw_js), len(js_gz))
+
+        st_head, head_hdrs, head_body = self._req("HEAD", "/preview.js", raw_resp=True)
+        self.assertEqual(st_head, 200)
+        self.assertEqual(head_body, b"")
+        self.assertGreater(int(head_hdrs.get("content-length", "0")), 1000)
+
+
+class TestPop3SyncAndFrontendJs(unittest.TestCase):
+    def test_pop3_sync_does_not_redownload_deleted_messages(self):
+        import mailfetch
+
+        tmp = tempfile.mkdtemp(prefix="fnmail_pop3_")
+        ctx = make_test_context(tmp)
+        try:
+            acc_id = repo.create_account(
+                ctx,
+                {
+                    "name": "POP3测试",
+                    "email": "pop@example.com",
+                    "protocol": "pop3",
+                    "in_host": "pop.example.com",
+                    "in_port": 995,
+                    "in_password": "secret",
+                    "pop3_keep_server": True,
+                },
+            )
+            server_mails = [
+                ("uid-a", b"From: a@example.com\r\nTo: pop@example.com\r\nSubject: Mail A\r\nMessage-ID: <a@ex>\r\n\r\nBody A"),
+                ("uid-b", b"From: b@example.com\r\nTo: pop@example.com\r\nSubject: Mail B\r\nMessage-ID: <b@ex>\r\n\r\nBody B"),
+            ]
+
+            class FakePOP3(object):
+                def stat(self):
+                    return len(server_mails), sum(len(m[1]) for m in server_mails)
+
+                def uidl(self):
+                    listing = [("%d %s" % (i + 1, uid)).encode("ascii") for i, (uid, _) in enumerate(server_mails)]
+                    return b"+OK", listing, 0
+
+                def retr(self, num):
+                    raw = server_mails[num - 1][1]
+                    return b"+OK", raw.split(b"\r\n"), len(raw)
+
+                def quit(self):
+                    pass
+
+            with mock.patch.object(mailfetch, "_pop3_connect", side_effect=lambda *a, **kw: FakePOP3()):
+                res1 = mailfetch.sync_pop3(ctx, acc_id)
+                self.assertEqual(res1["fetched"], 2)
+
+                # 用户将 Mail A 移入回收站并彻底删除
+                items = repo.list_messages(ctx, account_id=acc_id, kind="inbox")["items"]
+                mail_a = [m for m in items if m["subject"] == "Mail A"][0]
+                repo.delete_message(ctx, mail_a["id"], purge=False)
+                repo.delete_message(ctx, mail_a["id"], purge=True)
+
+                # 再次同步（服务器保留副本）：绝不能把已删的 Mail A 重新收回来
+                res2 = mailfetch.sync_pop3(ctx, acc_id)
+                self.assertEqual(res2["fetched"], 0)
+                self.assertEqual(repo.list_messages(ctx, account_id=acc_id, kind="inbox")["total"], 1)
+
+                # 服务器新到 Mail C：仅增量拉取 Mail C
+                server_mails.append(
+                    ("uid-c", b"From: c@example.com\r\nTo: pop@example.com\r\nSubject: Mail C\r\nMessage-ID: <c@ex>\r\n\r\nBody C")
+                )
+                res3 = mailfetch.sync_pop3(ctx, acc_id)
+                self.assertEqual(res3["fetched"], 1)
+                self.assertEqual(repo.list_messages(ctx, account_id=acc_id, kind="inbox")["total"], 2)
+        finally:
+            ctx.db.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 未安装，跳过前端脚本逻辑校验")
+    def test_frontend_address_parser_and_reply_all_via_node(self):
+        import subprocess
+
+        app_js = os.path.join(REPO_ROOT, "fnmail", "app", "www", "app.js")
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(%s, 'utf8');
+const ctx = {
+  localStorage: { getItem: () => '', setItem: () => {}, removeItem: () => {} },
+  document: { addEventListener: () => {}, querySelector: () => null, querySelectorAll: () => [] },
+  window: { self: 1, top: 1, isSecureContext: true },
+  location: { origin: 'http://127.0.0.1:7300' },
+  URL: URL
+};
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+const parsed = ctx.parseAddressInput('"Doe, Jane" <jane@example.com>, bob@example.com; "王, 五" <wang@example.cn>');
+if (parsed.length !== 3 || parsed[0] !== '"Doe, Jane" <jane@example.com>') {
+  throw new Error('parseAddressInput failed: ' + JSON.stringify(parsed));
+}
+const replyAll = ctx.buildReplyAllTargets({
+  account_id: 1,
+  account_email: 'me@example.com',
+  from: { name: 'Sender', addr: 'sender@example.com' },
+  reply_to: 'reply-list@example.com',
+  to: [{ name: 'Me', addr: 'ME@example.com' }, { name: 'Colleague, A', addr: 'a@example.com' }],
+  cc: [{ name: 'Dup A', addr: 'A@example.com' }, { name: 'Boss', addr: 'boss@example.com' }]
+});
+if (replyAll.to !== 'reply-list@example.com') {
+  throw new Error('Reply-To not preferred: ' + JSON.stringify(replyAll));
+}
+if (replyAll.cc !== '"Colleague, A" <a@example.com>, Boss <boss@example.com>') {
+  throw new Error('Reply-All CC dedup/self-filter failed: ' + JSON.stringify(replyAll));
+}
+console.log('OK');
+""" % json.dumps(app_js)
+        out = subprocess.check_output(["node", "-e", script], text=True).strip()
+        self.assertEqual(out, "OK")
+
+
+if __name__ == "__main__":
+    unittest.main()
+

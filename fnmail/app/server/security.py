@@ -89,10 +89,13 @@ def decrypt_str(key, blob):
     if not blob:
         return ""
     if not blob.startswith("v1$"):
-        return ""
-    raw = b64d(blob[3:])
+        raise ValueError("凭据解密失败：未知的密文格式，请重新填写邮箱密码。")
+    try:
+        raw = b64d(blob[3:])
+    except Exception:
+        raise ValueError("凭据解密失败：密文编码已损坏，请重新填写邮箱密码。")
     if len(raw) < 32:
-        return ""
+        raise ValueError("凭据解密失败：密文已截断，请重新填写邮箱密码。")
     nonce, rest = raw[:16], raw[16:]
     cipher, tag = rest[:-16], rest[-16:]
     expect = hmac.new(key, b"fnmail-tag" + nonce + cipher, hashlib.sha256).digest()[:16]

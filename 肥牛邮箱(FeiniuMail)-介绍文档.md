@@ -9,28 +9,28 @@
 ## 一、主要功能
 
 ### 1. 收信与本地永久归档
-- 完整支持 **POP3** 与 **IMAP** 协议，提供定时自动后台收取与手动一键同步。
-- 每一封收到的邮件都会连同附件一起，以独立的 **`.eml` 原文格式**落盘保存至 NAS。
-- 采用「只增不减」的同步逻辑：已读状态只升级不回退，无惧因定时同步导致已读邮件被反复重置为未读。
+- 完整支持 **POP3** 与 **IMAP** 协议（自动跟踪 `UIDVALIDITY` 与远端自定义文件夹映射），提供定时自动后台收取与手动一键同步。
+- 每一封收到的邮件都会连同附件一起，以独立的 **`.eml` 标准原文格式**落盘至飞牛共享目录（`应用文件 / fnmail / mailbox`，支持旧版数据平滑自动迁移），在文件管理、快照与云同步中直接可见可用。
+- 采用「只增不减」的已读同步与远端 UID 墓碑机制：已读状态只升级不回退；普通删除先移入本地「已删除」回收站，删除或移动后的邮件不会在下一次收信时被重复拉回。
 
-### 2. 发信与已发送溯源
-- 基于 **SMTP** 协议发信，完整支持抄送（CC）、密送（BCC）与超大附件（单封最高合计 100 MB）。
-- 发出的所有邮件均在本地生成「已发送」副本，与收件箱数据统一归档、全局检索。
-- 发送前自动在底层剥离密送头信息，从根本上杜绝密送名单被泄露。
+### 2. 发信、草稿与在线附件预览
+- 基于 **SMTP** 协议发信，完整支持「回复 / 回复全部」（优先识别 `Reply-To`）、抄送（CC）、密送（BCC）、多账号动态签名切换与超大附件（单封最高合计 100 MB）。
+- 内置纯浏览器本地渲染的**附件在线预览**（按需懒加载 `Flyfish File Viewer`，支持 PDF、Word、Excel、PPT、图片、音视频及常见代码/文本），同时支持在飞牛桌面下直接调起 NAS 默认应用打开附件。
+- 发出的所有邮件均在本地生成「已发送」副本（支持全文、抄送与附件文件名检索），发送字节流从源头剥离 `Bcc` 头信息，杜绝密送名单泄露。
 
 ### 3. 高效通讯录
-- 内置轻量化通讯录，支持下载标准模板并通过 **CSV 批量导入**（自动按邮箱去重，单次支持 5000 条）。
+- 内置轻量化通讯录，支持下载标准模板并通过 **CSV 批量导入 / 全量导出**（自动按邮箱去重，单次支持 5000 条）。
 - 智能联想输入：在收件人/抄送区键入姓名或邮箱片段，实时弹出候选列表，支持键鼠快捷选中。
-- 兼容多种分隔符（逗号、分号、换行），轻松应对从外部 Excel 或文本中直接粘贴群发名单的场景。
+- 兼容双引号显示名与多种分隔符（逗号、分号、换行），轻松应对从外部 Excel 或文本中直接粘贴群发名单的场景。
 
 ### 4. 访问与底层安全
-- 首次部署需初始化访问口令，后续所有访问均需进行严格的口令鉴权。
-- 邮箱密码及敏感配置均采用密文加密存储，告别明文泄漏风险。
-- 默认隔离邮件正文中的远程图片与外部追踪资源，有效防御钓鱼邮件与隐私嗅探。
+- 首次部署需初始化访问口令（`scrypt` 哈希存储 + 登录防暴力破解限流），写操作具备同源与防伪请求头 CSRF 校验。
+- 邮箱密码及敏感配置采用 `HMAC-SHA256` 认证加密存储（权限 `600`），邮件正文与附件读取采用绑定单封邮件的短效只读票据与严格动态 `Content-Security-Policy` 沙箱隔离。
+- 默认隔离邮件正文中的远程图片与 CSS 外链追踪资源，有效防御钓鱼邮件、存储型 XSS 与隐私嗅探。
 
 ### 5. 极简部署与运维
-- 纯 Python3 标准库开发，**零第三方库依赖**，无需折腾复杂的运行环境。
-- 提供独立配置向导，安装阶段自动进行**端口占用检测**，避免系统冲突。
+- 后端纯 Python3 标准库开发，**零第三方 Python 库依赖**，无需折腾复杂的运行环境。
+- 提供独立安装/升级配置向导，自动进行**端口占用检测**并保留自定义服务端口。
 
 ---
 
@@ -41,7 +41,7 @@
 肥牛邮箱是**纯 NAS 端应用**，邮件资产统一托管在 NAS 端。无论你换电脑、换系统还是重装浏览器，只要打开网页，历史邮件和通讯录就在那里。无需任何导入导出，无需漫长重步。
 
 ### 2. 依托 NAS 级高可靠性，逐封永久留存
-每封邮件均以标准 `.eml` 原文落盘，这使得你的邮件目录能直接享受 NAS 系统自带的数据保护红利 —— RAID 阵列冗余、定时快照、异地备份、云盘同步策略均可无缝覆盖。你的邮件资产将享有与珍贵照片、重要文档同等级的最高安全保障。
+每封邮件均以标准 `.eml` 原文落盘至飞牛应用共享目录（`fnmail/mailbox`），这使得你的邮件目录能直接享受 NAS 系统自带的数据保护红利 —— RAID 阵列冗余、定时快照、异地备份、云盘同步策略均可无缝覆盖。你的邮件资产将享有与珍贵照片、重要文档同等级的最高安全保障。
 
 ### 3. 拒绝第三方中转，真正的数据主权
 整条链路仅在你的终端、NAS 与邮件服务商之间闭环运作。没有中间商的二次缓存，也没有第三方云端的数据分析。数据主权 100% 归属你自己，高度契合注重隐私与合规要求的用户。
@@ -61,7 +61,7 @@
 1. **获取安装包**：在项目发布页下载最新版本的 `.fpk` 格式应用包。
 2. **手动安装**：
    - 登录您的飞牛 OS 桌面，打开「**应用中心**」。
-   - 点击右上角（或菜单栏）的「**手动安装**」按钮。
+   - 点击右上角（或左下角菜单栏）的「**手动安装**」按钮。
    - 选择并上传刚刚下载的 `.fpk` 文件。
    - 跟随向导简单配置服务端口，点击完成即可一键部署。
 
@@ -93,28 +93,27 @@ FeiniuMail is a dedicated email client built **exclusively for Feiniu OS (fnOS)*
 ## 1. Key Features
 
 ### 1.1 Seamless Receiving & Permanent Archiving
-- Fully supports **POP3** and **IMAP** protocols, featuring both scheduled background sync and one-click manual fetch.
-- Every incoming message is independently archived to your NAS as an original **`.eml`** file, with all attachments saved alongside.
-- Adopts an "upgrade-only" read state logic: read statuses are only advanced, never rolled back. Scheduled syncs will never rudely mark your already-read emails as unread.
+- Fully supports **POP3** and **IMAP** protocols (with `UIDVALIDITY` tracking and custom folder mapping), featuring both scheduled background sync and one-click manual fetch.
+- Every incoming message is independently archived as a standard **`.eml`** file inside the fnOS shared folder (`fnmail/mailbox`, with automatic migration from legacy private directories), making it directly accessible to fnOS File Manager, snapshots, and backup tasks.
+- Adopts an "upgrade-only" read-state logic and remote UID tombstones: scheduled syncs never revert read status, and locally deleted (moved to Trash) or relocated messages are never re-downloaded on subsequent syncs.
 
-### 1.2 Secure Sending & Sent-Mail Retention
-- Dispatches emails via **SMTP**, fully supporting CC, BCC, and large attachments (up to 100 MB per message).
-- All outgoing emails are retained in a local "Sent" folder, universally searchable alongside your inbox archive.
-- BCC headers are automatically stripped at the core level before dispatch, mathematically eliminating the risk of exposing blind recipients.
+### 1.2 Secure Sending, Drafts & Built-in Attachment Preview
+- Dispatches emails via **SMTP**, supporting Reply / Reply-All (`Reply-To` aware), CC, BCC, per-account dynamic signatures, and large attachments (up to 100 MB per message).
+- Built-in client-side **attachment preview** (on-demand lazy-loaded `Flyfish File Viewer` for PDF, Word, Excel, PowerPoint, images, audio/video, and code/text), plus native fnOS default-app opening.
+- Outgoing emails are archived in a local "Sent" folder (searchable across full body text, CC, and attachment filenames), while `Bcc` headers are omitted from wire bytes at construction time.
 
 ### 1.3 Efficient Address Book
-- Features a lightweight built-in contact manager. Supports **bulk CSV imports** (up to 5,000 rows per batch, automatically deduplicated by email address) with a downloadable template.
-- Smart suggestions: Typing a name or email fragment in the To/CC/BCC fields instantly triggers a live dropdown list, easily navigable via keyboard or mouse.
-- Highly flexible recipient fields accept commas, semicolons, and line breaks, making copy-pasting bulk lists from Excel or external texts a breeze.
+- Lightweight built-in contact manager supporting **bulk CSV import & full export** (up to 5,000 rows per batch, deduplicated by email address) with a downloadable template.
+- Smart autocomplete suggestions in To/CC/BCC fields, supporting quoted display names alongside comma, semicolon, and newline delimiters.
 
 ### 1.4 Hardened Access & Security
-- A mandatory access passcode is established on first launch, ensuring strict authentication for all future visits.
-- All mailbox passwords and sensitive configurations are encrypted at rest. No plaintext leaks, ever.
-- Remote images and external tracking pixels in email bodies are blocked by default, effectively shielding you from phishing attempts and privacy sniffers.
+- Mandatory `scrypt`-hashed access passcode on first launch with brute-force login rate limiting and CSRF validation on state-changing endpoints.
+- Mailbox credentials are encrypted at rest with authenticated `HMAC-SHA256` (`0600` key file); message bodies and attachments use short-lived, single-message read-only media tickets and strict `Content-Security-Policy` sandboxing.
+- Remote images and CSS tracking URLs in email bodies are blocked by default.
 
 ### 1.5 Painless Deployment & Maintenance
-- Developed using pure Python 3 standard libraries with **zero third-party dependencies**. No messy runtime environments required.
-- The built-in setup wizard automatically performs **port-occupancy checks** during installation to prevent system conflicts.
+- Pure Python 3 standard-library backend with **zero third-party Python dependencies**.
+- Built-in setup wizard checks port availability during install/config and preserves custom ports across upgrades.
 
 ---
 
