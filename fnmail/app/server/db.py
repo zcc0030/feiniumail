@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """SQLite 访问层：连接管理 + 建表。"""
+import contextlib
 import os
 import sqlite3
 import threading
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS folders (
     name         TEXT    NOT NULL,
     kind         TEXT    NOT NULL DEFAULT 'custom',
     remote_name  TEXT    NOT NULL DEFAULT '',
+    uid_validity TEXT    NOT NULL DEFAULT '',
     is_synced    INTEGER NOT NULL DEFAULT 1,
     sort         INTEGER NOT NULL DEFAULT 0,
     created_at   INTEGER NOT NULL DEFAULT 0
@@ -76,6 +78,7 @@ CREATE TABLE IF NOT EXISTS messages (
     is_draft      INTEGER NOT NULL DEFAULT 0,
     remote_flags  TEXT    NOT NULL DEFAULT '',
     body_preview  TEXT    NOT NULL DEFAULT '',
+    body_text     TEXT    NOT NULL DEFAULT '',
     eml_path      TEXT    NOT NULL DEFAULT '',
     created_at    INTEGER NOT NULL DEFAULT 0
 );
@@ -83,6 +86,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_uid ON messages(account_id, folder_id,
 CREATE INDEX IF NOT EXISTS idx_msg_folder ON messages(folder_id, date_ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_msg_account ON messages(account_id);
 CREATE INDEX IF NOT EXISTS idx_msg_messageid ON messages(message_id);
+
+CREATE TABLE IF NOT EXISTS synced_uids (
+    account_id   INTEGER NOT NULL,
+    folder_key   TEXT    NOT NULL,
+    uid_validity TEXT    NOT NULL DEFAULT '',
+    uid          TEXT    NOT NULL,
+    created_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, folder_key, uid)
+);
 
 CREATE TABLE IF NOT EXISTS attachments (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -95,6 +107,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     is_inline    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_attach_msg ON attachments(message_id, part_index);
+CREATE INDEX IF NOT EXISTS idx_attach_filename ON attachments(filename);
 
 CREATE TABLE IF NOT EXISTS contacts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +145,11 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
 """
 
+MIGRATIONS = (
+    ("folders", "uid_validity", "TEXT NOT NULL DEFAULT ''"),
+    ("messages", "body_text", "TEXT NOT NULL DEFAULT ''"),
+)
+
 
 class Database(object):
     def __init__(self, path):
@@ -152,6 +170,7 @@ class Database(object):
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=15000")
             self._local.conn = conn
+            self._local.tx_depth = 0
         return conn
 
     def close(self):
@@ -162,10 +181,37 @@ class Database(object):
             except Exception:
                 pass
             self._local.conn = None
+            self._local.tx_depth = 0
 
     def init_schema(self):
         conn = self.conn()
         conn.executescript(SCHEMA)
+        for table, column, decl in MIGRATIONS:
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+            if column not in cols:
+                conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
+
+    @contextlib.contextmanager
+    def transaction(self):
+        conn = self.conn()
+        depth = getattr(self._local, "tx_depth", 0)
+        if depth == 0:
+            conn.execute("BEGIN IMMEDIATE")
+        self._local.tx_depth = depth + 1
+        try:
+            yield conn
+        except Exception:
+            self._local.tx_depth = max(0, getattr(self._local, "tx_depth", 1) - 1)
+            if self._local.tx_depth == 0 and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+            raise
+        else:
+            self._local.tx_depth = max(0, getattr(self._local, "tx_depth", 1) - 1)
+            if self._local.tx_depth == 0 and conn.in_transaction:
+                conn.execute("COMMIT")
 
     def execute(self, sql, args=()):
         return self.conn().execute(sql, args)

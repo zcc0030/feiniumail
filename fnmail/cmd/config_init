@@ -18,8 +18,8 @@ case "$PORT" in
         ;;
 esac
 
-if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
-    msg="$TAG 服务端口超出范围（1-65535）：$PORT"
+if [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+    msg="$TAG 服务端口必须在 1024-65535 之间：$PORT"
     echo "$msg" >&2
     [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "$msg" > "$TRIM_TEMP_LOGFILE"
     exit 1

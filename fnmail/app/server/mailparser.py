@@ -69,6 +69,19 @@ def _decode_payload(part):
     return data.decode("utf-8", "replace")
 
 
+def _rfc822_bytes(part):
+    payload = part.get_payload()
+    if isinstance(payload, list) and payload:
+        try:
+            return payload[0].as_bytes()
+        except Exception:
+            pass
+    try:
+        return part.as_bytes()
+    except Exception:
+        return b""
+
+
 def _part_size(part):
     """估算部件解码后的字节数，用于附件列表展示。
 
@@ -77,6 +90,8 @@ def _part_size(part):
     按编码后的文本长度换算即可：base64 结果精确（仅需扣除补位符），
     其他编码同样只需一次编码转换，不做多余的拷贝。
     """
+    if (part.get_content_type() or "").lower() == "message/rfc822":
+        return len(_rfc822_bytes(part))
     payload = part.get_payload()
     if isinstance(payload, list):
         return 0
@@ -101,9 +116,10 @@ def parse_date(value):
         return 0
     try:
         if parsed.tzinfo is None:
-            import time as _time
+            import datetime as _dt
 
-            return int(_time.mktime(parsed.timetuple()))
+            # RFC 5322 中 -0000 会被解析为 tzinfo=None，语义是 UTC 时间而非本地时区
+            parsed = parsed.replace(tzinfo=_dt.timezone.utc)
         return int(parsed.timestamp())
     except Exception:
         return 0
@@ -154,11 +170,39 @@ def parse_message(raw, with_bodies=True):
     texts = []
     htmls = []
     attachments = []
+    skip_ids = set()
     if with_bodies:
         for index, part in enumerate(msg.walk()):
-            if part.is_multipart():
+            if id(part) in skip_ids:
                 continue
             ctype = (part.get_content_type() or "text/plain").lower()
+            if part is not msg and ctype == "message/rfc822":
+                # 嵌套转发的 .eml 附件整体保留为一个独立附件，不拆散混入外层正文
+                for sub in part.walk():
+                    if sub is not part:
+                        skip_ids.add(id(sub))
+                filename = header_text(part.get_filename())
+                if not filename:
+                    payload_list = part.get_payload()
+                    inner_subj = ""
+                    if isinstance(payload_list, list) and payload_list:
+                        inner_subj = header_text(payload_list[0].get("Subject"))
+                    filename = (inner_subj[:60] + ".eml") if inner_subj else (u"转发邮件-%d.eml" % (len(attachments) + 1))
+                elif not filename.lower().endswith(".eml"):
+                    filename += ".eml"
+                attachments.append(
+                    {
+                        "part_index": index,
+                        "filename": filename,
+                        "content_type": "message/rfc822",
+                        "size": _part_size(part),
+                        "content_id": header_text(part.get("Content-ID")).strip("<>").strip(),
+                        "is_inline": 0,
+                    }
+                )
+                continue
+            if part.is_multipart():
+                continue
             disposition = (part.get_content_disposition() or "").lower()
             filename = header_text(part.get_filename())
             content_id = header_text(part.get("Content-ID")).strip("<>").strip()
@@ -194,7 +238,7 @@ def parse_message(raw, with_bodies=True):
 
 
 def iter_parts(raw):
-    """按 walk() 顺序枚举所有非 multipart 部件，索引与 parse_message 保持一致。"""
+    """按 walk() 顺序枚举所有部件，索引与 parse_message 保持一致。"""
     msg = BytesParser(policy=POLICY).parsebytes(raw)
     for index, part in enumerate(msg.walk()):
         yield index, part
@@ -205,16 +249,27 @@ def get_part_payload(raw, index):
     for current, part in iter_parts(raw):
         if current != index:
             continue
-        try:
-            payload = part.get_payload(decode=True)
-        except Exception:
-            payload = None
-        if payload is None:
-            text = part.get_payload()
-            payload = text.encode("utf-8", "replace") if isinstance(text, str) else b""
+        ctype = (part.get_content_type() or "application/octet-stream").lower()
+        filename = header_text(part.get_filename())
+        if ctype == "message/rfc822":
+            payload = _rfc822_bytes(part)
+            if not filename:
+                sub_list = part.get_payload()
+                inner_subj = header_text(sub_list[0].get("Subject")) if isinstance(sub_list, list) and sub_list else ""
+                filename = (inner_subj[:60] + ".eml") if inner_subj else ("message-%d.eml" % index)
+            elif not filename.lower().endswith(".eml"):
+                filename += ".eml"
+        else:
+            try:
+                payload = part.get_payload(decode=True)
+            except Exception:
+                payload = None
+            if payload is None:
+                text = part.get_payload()
+                payload = text.encode("utf-8", "replace") if isinstance(text, str) else b""
         return {
-            "filename": header_text(part.get_filename()),
-            "content_type": (part.get_content_type() or "application/octet-stream"),
+            "filename": filename,
+            "content_type": ctype,
             "data": payload,
             "content_id": header_text(part.get("Content-ID")).strip("<>").strip(),
         }

@@ -891,9 +891,20 @@ function handleBatch(action) {
     return;
   }
   if (action === 'delete') {
-    confirmBox('删除邮件', '确定要删除选中的 ' + ids.length + ' 封邮件吗？本地归档文件会一并删除。', function () {
-      api('/api/messages/batch', { method: 'POST', body: { ids: ids, action: 'delete' } })
-        .then(function (data) { state.selection = {}; toast('已删除 ' + data.affected + ' 封', 'ok'); loadMessages(); reload(); })
+    var curFolder = currentFolderRow();
+    var inTrash = !!(curFolder && curFolder.kind === 'trash');
+    var title = inTrash ? '彻底删除邮件' : '删除邮件';
+    var promptText = inTrash
+      ? '确定要彻底删除选中的 ' + ids.length + ' 封邮件吗？本地 .eml 归档文件将永久移除且不可恢复。'
+      : '确定要将选中的 ' + ids.length + ' 封邮件移入「已删除」吗？';
+    confirmBox(title, promptText, function () {
+      api('/api/messages/batch', { method: 'POST', body: { ids: ids, action: inTrash ? 'purge' : 'delete' } })
+        .then(function (data) {
+          state.selection = {};
+          toast((inTrash ? '已彻底删除 ' : '已移入「已删除」 ') + data.affected + ' 封', 'ok');
+          loadMessages();
+          reload();
+        })
         .catch(function (err) { toast(err.message, 'err'); });
     });
     return;
@@ -1019,7 +1030,7 @@ function renderReader() {
     (msg.is_draft ? '<button class="btn small primary" data-act="edit-draft">继续编辑</button>' : '') +
     '  <div class="spacer"></div>' +
     '  <a class="btn small" href="/api/messages/' + msg.id + '/raw?_t=' + token + '">下载原邮件</a>' +
-    '  <button class="btn small danger" data-act="delete-msg">删除</button>' +
+    '  <button class="btn small danger" data-act="delete-msg">' + (msg.folder_kind === 'trash' ? '彻底删除' : '删除') + '</button>' +
     '</div>';
   if (msg.remote_images) {
     html += '<div class="read-banner"><span>此邮件包含 ' + msg.remote_images + ' 张外部图片，已默认阻止以避免被追踪。</span>' +
@@ -1100,22 +1111,38 @@ function onReaderClick(event) {
     return;
   }
   if (act === 'delete-msg') {
-    confirmBox('删除邮件', '确定要删除这封邮件吗？本地归档文件会一并删除。', function () {
+    var inTrash = msg.folder_kind === 'trash';
+    if (inTrash) {
+      confirmBox('彻底删除邮件', '确定要彻底删除这封邮件吗？本地 .eml 归档文件将永久删除且不可恢复。', function () {
+        api('/api/messages/' + msg.id + '/delete?purge=1', { method: 'POST' }).then(function () {
+          toast('已彻底删除', 'ok');
+          detachBodyFrame();
+          $('#main').classList.remove('reading');
+          state.current = null;
+          loadMessages();
+          reload().catch(function () { });
+        }).catch(function (err) { toast(err.message, 'err'); });
+      });
+    } else {
       api('/api/messages/' + msg.id + '/delete', { method: 'POST' }).then(function () {
-        toast('已删除', 'ok');
+        toast('已移入「已删除」', 'ok');
+        detachBodyFrame();
         $('#main').classList.remove('reading');
         state.current = null;
         loadMessages();
         reload().catch(function () { });
       }).catch(function (err) { toast(err.message, 'err'); });
-    });
+    }
     return;
   }
   if (act === 'edit-draft') {
     openCompose({
       accountId: msg.account_id, draftId: msg.id,
       to: addrList(msg.to), cc: addrList(msg.cc), bcc: addrList(msg.bcc),
-      subject: msg.subject, html: (msg.draft && msg.draft.html) || '', text: (msg.draft && msg.draft.text) || ''
+      subject: msg.subject,
+      html: (msg.draft && msg.draft.html) || '',
+      text: (msg.draft && msg.draft.text) || '',
+      attachments: (msg.draft && msg.draft.attachments) || []
     });
     return;
   }
@@ -1132,12 +1159,20 @@ function onReaderClick(event) {
         references: (msg.references ? msg.references + ' ' : '') + (msg.message_id || '')
       });
     } else {
+      var refAttachments = (msg.attachments || []).map(function (a) {
+        return {
+          ref_message_id: msg.id,
+          part_index: a.part_index,
+          filename: a.filename || '附件',
+          content_type: a.content_type || 'application/octet-stream',
+          size: a.size || 0
+        };
+      });
       openCompose({
         accountId: msg.account_id,
         subject: /^fwd:/i.test(subject) ? subject : 'Fwd: ' + subject,
         html: quoteHtml(msg, true),
-        // 原邮件里的附件随转发一起带走，由写信窗口在后台逐个读出来。
-        forwardFrom: msg
+        attachments: refAttachments
       });
     }
     return;
@@ -1345,13 +1380,19 @@ function quoteHtml(msg, withHeader) {
     head = '<div><br></div><div>---------- 转发的邮件 ----------</div>' +
       '<div>发件人：' + esc(addrText(msg.from)) + '</div>' +
       '<div>收件人：' + esc(addrList(msg.to)) + '</div>' +
+      (msg.cc && msg.cc.length ? '<div>抄送：' + esc(addrList(msg.cc)) + '</div>' : '') +
       '<div>日期：' + esc(fmtFull(msg.date_ts)) + '</div>' +
       '<div>主题：' + esc(msg.subject || '') + '</div><div><br></div>';
+  } else {
+    head = '<div><br></div><div style="color:#5c6470;font-size:12px">在 ' + esc(fmtFull(msg.date_ts)) + '，' +
+      esc(addrText(msg.from)) + ' 写道：</div>';
   }
-  var body = msg.text ? '<blockquote style="margin:0 0 0 8px;padding-left:12px;border-left:2px solid #dfe3e8">' +
-    esc(msg.text).replace(/\n/g, '<br>') + '</blockquote>'
-    : '<blockquote style="margin:0 0 0 8px;padding-left:12px;border-left:2px solid #dfe3e8">（原邮件为 HTML 正文，已保留在本地归档中）</blockquote>';
-  return head + '<div><br></div>' + body;
+  var content = msg.quote_html
+    ? msg.quote_html
+    : (msg.text ? esc(msg.text).replace(/\n/g, '<br>') : '');
+  var body = '<blockquote style="margin:4px 0 0 8px;padding-left:12px;border-left:2px solid #dfe3e8">' +
+    (content || '<span style="color:#8b939f">（原邮件无正文内容）</span>') + '</blockquote>';
+  return head + body;
 }
 
 /* ===================================================================== 写信 */
@@ -1621,24 +1662,13 @@ function openCompose(opts) {
       addrBox.addEventListener('input', function () { autoGrowAddrBox(addrBox); });
       autoGrowAddrBox(addrBox);
 
-      // 转发：原邮件的附件在后台逐个读出，读完自动出现在附件区，可自行删除。
-      var fwd = opts.forwardFrom;
-      if (fwd && fwd.attachments && fwd.attachments.length) {
-        fwd.attachments.forEach(function (item) {
-          var name = item.filename || '附件';
-          compose.pendingAttach.push(name);
-          renderAttachChips();
-          fetchAttachmentData(fwd.id, item).then(function (att) {
-            compose.attachments.push(att);
-          }).catch(function (err) {
-            toast('附件「' + name + '」未能一并转发：' + (err && err.message ? err.message : '读取失败'), 'err');
-          }).then(function () {
-            var at = compose.pendingAttach.indexOf(name);
-            if (at >= 0) compose.pendingAttach.splice(at, 1);
-            if (state.compose === compose) renderAttachChips();
-          });
-        });
+      // 草稿或回复全部带有抄送 / 密送时默认展开对应输入栏，避免被折叠隐藏忽略
+      if ((opts.cc && String(opts.cc).trim()) || (opts.bcc && String(opts.bcc).trim())) {
+        var ccWrap = $('#cmpCcWrap', wrapper);
+        if (ccWrap) ccWrap.style.display = '';
       }
+      // 初始附件（来自继续编辑草稿或转发的本地引用附件）挂载后立即渲染标签
+      renderAttachChips();
     }
   });
 
@@ -2219,7 +2249,10 @@ function sendCompose(asDraft) {
     in_reply_to: compose.inReplyTo,
     references: compose.references
   };
-  if (!asDraft && !payload.to.length) { toast('请填写收件人', 'err'); return; }
+  if (!asDraft && !payload.to.length && !payload.cc.length && !payload.bcc.length) {
+    toast('请至少填写一个收件人（或抄送 / 密送）', 'err');
+    return;
+  }
   if (compose.pendingAttach && compose.pendingAttach.length) { toast('附件还在准备中，请稍候再发送', 'err'); return; }
   var status = $('#cmpStatus');
   if (status) status.textContent = asDraft ? '正在保存草稿…' : '正在发送…';
@@ -2235,9 +2268,14 @@ function sendCompose(asDraft) {
     if (asDraft) {
       toast('草稿已保存', 'ok');
     } else {
+      var refusedKeys = data.refused ? Object.keys(data.refused) : [];
       var extra = '';
       if (typeof data.recipients !== 'undefined') extra = '（' + data.recipients.length + ' 个收件人）';
-      toast('邮件已发送' + extra, 'ok');
+      if (refusedKeys.length) {
+        toast('邮件已投递，但以下收件人被服务器拒收：' + refusedKeys.join(', '), 'err');
+      } else {
+        toast('邮件已发送' + extra, 'ok');
+      }
       if (data.server_message && data.server_synced === false) toast(data.server_message, '');
     }
     reload().then(function () { if (state.view === 'mail') loadMessages(); });

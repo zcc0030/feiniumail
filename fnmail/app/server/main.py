@@ -78,7 +78,13 @@ class AppContext(object):
         os.makedirs(os.path.join(self.data_dir, "tmp"), exist_ok=True)
 
         self.db = db.Database(os.path.join(self.data_dir, "fnmail.db"))
-        self.blobs = blobstore.BlobStore(os.path.join(self.data_dir, "mailbox"))
+        legacy_mailbox = os.path.join(self.data_dir, "mailbox")
+        mailbox_root, shared_mode = resolve_mailbox_root(
+            self.app_dir, self.data_dir, getattr(args, "mailbox_dir", "") or ""
+        )
+        self.blobs = blobstore.BlobStore(
+            mailbox_root, fallback_roots=[legacy_mailbox], shared_mode=shared_mode
+        )
         self.secret = self._load_secret()
         self.sync_state = {}
         self.sync_manager = None
@@ -88,15 +94,22 @@ class AppContext(object):
         except OSError:
             pass
 
+        self._migrate_legacy_mailbox(legacy_mailbox, shared_mode)
         self._dedup_legacy_duplicates()
+        self._backfill_synced_uids()
+
+    def _migrate_legacy_mailbox(self, legacy_mailbox, shared_mode):
+        if not shared_mode:
+            return
+        try:
+            moved = self.blobs.migrate_from(legacy_mailbox)
+            if moved:
+                self.log("info", "system", u"已将 %d 封历史邮件归档自动迁移至共享目录 %s" % (moved, self.blobs.root))
+        except Exception as exc:
+            self.log("warn", "system", u"迁移旧版邮件归档时遇到异常（仍支持原地回退读取）：%s" % exc)
 
     def _dedup_legacy_duplicates(self):
-        """一次性清理历史遗留的重复邮件（同一文件夹、同一 Message-ID）。
-
-        早期版本发信时归档到本地「已发送」的副本没有服务器 uid，IMAP 同步又把这封
-        邮件从服务器「已发送」收了回来，于是同一封邮件显示两次。此处只在首次启动时
-        合并一次，避免老用户升级后仍然看到重复。
-        """
+        """一次性清理历史遗留的重复邮件（同一文件夹、同一 Message-ID）。"""
         if self.db.meta_get("dedup_message_id_v1"):
             return
         try:
@@ -107,6 +120,52 @@ class AppContext(object):
         self.db.meta_set("dedup_message_id_v1", "1")
         if removed:
             self.log("info", "system", u"已合并历史重复邮件 %d 封" % removed)
+
+    def _backfill_synced_uids(self):
+        try:
+            repo.backfill_synced_uids(self)
+        except Exception as exc:
+            self.log("warn", "system", u"初始化远端邮件墓碑索引失败：%s" % exc)
+
+    def cleanup_message_exports(self, message_id):
+        """删除邮件时同步清理曾经导出到共享目录供默认应用打开的临时文件。"""
+        import shutil
+
+        prefix = "%s_" % int(message_id)
+        for root in (export_root(self), legacy_export_root(self)):
+            if not root or not os.path.isdir(root):
+                continue
+            try:
+                for entry in os.listdir(root):
+                    if entry.startswith(prefix):
+                        shutil.rmtree(os.path.join(root, entry), ignore_errors=True)
+            except OSError:
+                pass
+
+    def cleanup_temp_exports(self, max_age=86400):
+        """定期清理超过 24 小时未访问的『用默认应用打开』临时导出缓存。"""
+        import shutil
+
+        cutoff = time.time() - max(3600, int(max_age))
+        for root in (export_root(self), legacy_export_root(self)):
+            if not root or not os.path.isdir(root):
+                continue
+            try:
+                for entry in os.listdir(root):
+                    sub = os.path.join(root, entry)
+                    if not os.path.isdir(sub):
+                        continue
+                    try:
+                        newest = os.path.getmtime(sub)
+                        for fname in os.listdir(sub):
+                            fpath = os.path.join(sub, fname)
+                            newest = max(newest, os.path.getmtime(fpath))
+                        if newest < cutoff:
+                            shutil.rmtree(sub, ignore_errors=True)
+                    except OSError:
+                        continue
+            except OSError:
+                pass
 
     # --- 初始化 ---
     def _load_secret(self):
@@ -273,23 +332,39 @@ def content_disposition(filename, inline=False):
 EXPORT_SHARE_NAME = "fnmail/mailbox"
 
 
-def export_root(ctx):
-    """附件导出目录。
-
-    附件只为「用默认应用打开」而临时落盘：系统需要的是 /vol?/@appshare/…
-    这样真实存在的物理路径，所以必须写进 config/resource 声明的共享目录。
-    安装卷不固定、shares 下又是软链接，因此按候选顺序探测第一个存在的目录。
-    """
-    app_root = os.path.dirname(os.path.abspath(ctx.app_dir))
+def _share_candidates(app_dir):
+    app_root = os.path.dirname(os.path.abspath(app_dir))
     candidates = [
         os.path.join(app_root, "shares", *EXPORT_SHARE_NAME.split("/")),
         os.path.join(app_root, "shares", EXPORT_SHARE_NAME.split("/")[-1]),
     ]
     candidates.extend(sorted(glob.glob("/vol*/@appshare/" + EXPORT_SHARE_NAME)))
-    for base in candidates:
+    return candidates
+
+
+def resolve_mailbox_root(app_dir, data_dir, explicit_dir=""):
+    """优先使用飞牛 config/resource 声明的共享目录 fnmail/mailbox 保存 .eml 归档；非飞牛环境回退到 data_dir/mailbox。"""
+    if explicit_dir:
+        return os.path.abspath(explicit_dir), True
+    for base in _share_candidates(app_dir):
+        if os.path.isdir(base):
+            return os.path.abspath(base), True
+    return os.path.join(os.path.abspath(data_dir), "mailbox"), False
+
+
+def export_root(ctx):
+    """『用默认应用打开』临时落盘目录（使用隐藏子目录 .open_cache，避免污染归档根目录）。"""
+    for base in _share_candidates(ctx.app_dir):
+        if os.path.isdir(base):
+            return os.path.join(base, ".open_cache")
+    return os.path.join(ctx.blobs.root, ".open_cache")
+
+
+def legacy_export_root(ctx):
+    for base in _share_candidates(ctx.app_dir):
         if os.path.isdir(base):
             return os.path.join(base, "attachments")
-    return os.path.join(candidates[0], "attachments")
+    return None
 
 
 def safe_filename(name):
@@ -319,6 +394,7 @@ def build_bootstrap(ctx):
             "version": ctx.version,
             "port": ctx.port,
             "data_dir": ctx.data_dir,
+            "mailbox_dir": ctx.blobs.root,
             "started": ctx.started,
         },
         "accounts": accounts,
@@ -350,6 +426,7 @@ def message_detail(ctx, message_id):
     row["from"] = {"name": row.get("from_name") or "", "addr": row.get("from_addr") or ""}
 
     parsed = parse_message_cached(ctx, row)
+    attach_rows = repo.list_attachments(ctx, row["id"])
     detail = {
         "id": row["id"],
         "account_id": row["account_id"],
@@ -369,10 +446,11 @@ def message_detail(ctx, message_id):
         "is_starred": row.get("is_starred") or 0,
         "is_draft": row.get("is_draft") or 0,
         "message_id": row.get("message_id") or "",
-        "attachments": repo.list_attachments(ctx, row["id"]),
+        "attachments": attach_rows,
         "has_eml": bool(parsed),
         "has_html": False,
         "text": "",
+        "quote_html": "",
         "preview": row.get("body_preview") or "",
         "remote_images": 0,
     }
@@ -385,6 +463,10 @@ def message_detail(ctx, message_id):
             _fragment, remote = htmlsanitize.sanitize_mail_html(
                 parsed["html"], allow_images=False, message_id=row["id"]
             )
+            quote_frag, _ = htmlsanitize.sanitize_mail_html(
+                parsed["html"], allow_images=False, for_quote=True
+            )
+            detail["quote_html"] = quote_frag
             detail["remote_images"] = len(remote)
             detail["remote_image_list"] = remote[:20]
         if row.get("is_draft"):
@@ -395,6 +477,16 @@ def message_detail(ctx, message_id):
                 "subject": detail["subject"],
                 "text": detail["text"],
                 "html": parsed.get("html") or "",
+                "attachments": [
+                    {
+                        "ref_message_id": row["id"],
+                        "part_index": item["part_index"],
+                        "filename": item["filename"],
+                        "content_type": item["content_type"],
+                        "size": item["size"],
+                    }
+                    for item in attach_rows
+                ],
             }
     return detail
 
@@ -803,7 +895,10 @@ def api_folder_update(ctx, req, params):
         raise ApiError(u"文件夹名称不能为空")
     if repo.get_folder(ctx, params["folder_id"]) is None:
         raise ApiError(u"文件夹不存在", 404)
-    repo.rename_folder(ctx, params["folder_id"], name)
+    try:
+        repo.rename_folder(ctx, params["folder_id"], name)
+    except ValueError as exc:
+        raise ApiError(str(exc))
     req.send_json({"ok": True})
 
 
@@ -937,15 +1032,23 @@ def api_message_move(ctx, req, params):
         raise ApiError(u"缺少目标文件夹")
     if repo.get_folder(ctx, folder_id) is None:
         raise ApiError(u"目标文件夹不存在", 404)
-    repo.move_message(ctx, params["message_id"], folder_id)
+    try:
+        repo.move_message(ctx, params["message_id"], folder_id)
+    except ValueError as exc:
+        raise ApiError(str(exc))
     req.send_json({"ok": True})
 
 
 @route("POST", r"/api/messages/(?P<message_id>\d+)/delete")
 def api_message_delete(ctx, req, params):
-    if not repo.delete_message(ctx, params["message_id"]):
+    row = repo.get_message(ctx, params["message_id"])
+    if row is None:
         raise ApiError(u"邮件不存在", 404)
-    req.send_json({"ok": True})
+    folder = repo.get_folder(ctx, row["folder_id"])
+    purge = req.param("purge") == "1" or bool(folder and folder.get("kind") == "trash")
+    if not repo.delete_message(ctx, params["message_id"], purge=purge):
+        raise ApiError(u"邮件不存在", 404)
+    req.send_json({"ok": True, "purged": purge})
 
 
 @route("POST", r"/api/messages/batch")
@@ -966,16 +1069,17 @@ def api_message_send(ctx, req, params):
     account_id = payload.get("account_id")
     if not account_id:
         raise ApiError(u"请先选择发件账号")
-    draft_id = payload.get("draft_id")
-    if draft_id:
-        existing = repo.get_message(ctx, draft_id)
-        if existing is not None and existing.get("is_draft"):
-            repo.delete_message(ctx, existing["id"])
     try:
         result = mailsend.send_mail(ctx, int(account_id), payload)
     except mailsend.SendError as exc:
         ctx.log("error", "smtp", u"发信失败：%s" % exc)
         raise ApiError(str(exc))
+    # 必须在发信真正成功之后才物理删除原草稿，防止发信失败导致草稿与引用附件双双丢失
+    draft_id = payload.get("draft_id")
+    if draft_id:
+        existing = repo.get_message(ctx, draft_id)
+        if existing is not None and existing.get("is_draft"):
+            repo.delete_message(ctx, existing["id"], purge=True)
     req.send_json(result)
 
 
@@ -1331,6 +1435,7 @@ def parse_args(argv):
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--etc-dir", required=True)
     parser.add_argument("--app-dir", required=True)
+    parser.add_argument("--mailbox-dir", default="")
     parser.add_argument("--log-file", default="")
     return parser.parse_args(argv)
 

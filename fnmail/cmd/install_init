@@ -1,9 +1,25 @@
 #!/bin/bash
-# 安装前检查：确认存在可用的 Python 3 运行环境（含所需标准库）
+# 安装前检查：校验端口合法性并确认存在可用的 Python 3 运行环境（含所需标准库）
 set -u
 
 TAG="[fnmail]"
 TRIM_TEMP_LOGFILE="${TRIM_TEMP_LOGFILE:-}"
+PORT="${wizard_port:-7300}"
+
+case "$PORT" in
+    ''|*[!0-9]*)
+        msg="$TAG 服务端口必须是数字：'$PORT'"
+        echo "$msg" >&2
+        [ -n "$TRIM_TEMP_LOGFILE" ] && echo "$msg" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+        ;;
+esac
+if [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+    msg="$TAG 服务端口必须在 1024-65535 之间（当前填写：$PORT）"
+    echo "$msg" >&2
+    [ -n "$TRIM_TEMP_LOGFILE" ] && echo "$msg" > "$TRIM_TEMP_LOGFILE"
+    exit 1
+fi
 
 # 任意 python3 只能证明“有 python”，不能证明标准库齐全，
 # 这里直接验证 FeiniuMail 真正会用到的模块，避免装完才发现起不来。
@@ -13,11 +29,14 @@ check_python() {
 
 FOUND=""
 MISSING=""
-for cand in "$(command -v python3 2>/dev/null || true)" \
+for cand in "${FNMAIL_PYTHON:-}" \
+            "$(command -v python3 2>/dev/null || true)" \
             "$(command -v python 2>/dev/null || true)" \
             /var/apps/python312/target/bin/python3 \
             /var/apps/python311/target/bin/python3 \
-            /var/apps/python310/target/bin/python3; do
+            /var/apps/python310/target/bin/python3 \
+            /var/apps/python39/target/bin/python3 \
+            /var/apps/python38/target/bin/python3; do
     [ -n "$cand" ] && [ -x "$cand" ] || continue
     if check_python "$cand"; then
         exit 0

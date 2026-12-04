@@ -1,26 +1,14 @@
 [
     {
-        "stepTitle": "服务端口",
+        "stepTitle": "升级说明",
         "items": [
             {
-                "type": "text",
-                "field": "wizard_port",
-                "label": "服务端口",
-                "initValue": "7300",
-                "rules": [
-                    {
-                        "required": true,
-                        "message": "请填写服务端口"
-                    },
-                    {
-                        "pattern": "^[0-9]{4,5}$",
-                        "message": "端口必须是 4-5 位数字"
-                    }
-                ]
+                "type": "tips",
+                "helpText": "覆盖升级将自动保留原有的服务端口、访问口令、邮箱账号与通讯录配置。"
             },
             {
                 "type": "tips",
-                "helpText": "邮件账号、口令与通讯录数据在升级过程中会自动保留。"
+                "helpText": "旧版私有目录中的邮件归档将在启动时自动平滑迁移至共享目录 fnmail/mailbox，数据完整延续。"
             }
         ]
     }

@@ -148,14 +148,18 @@ def _pop3_uidl_map(conn):
     return pairs
 
 
-def sync_pop3(ctx, account_id, progress=None):
-    row, creds = _prepare(ctx, repo.get_account(ctx, account_id))
+def sync_pop3(ctx, account_id, progress=None, should_stop=None):
+    account = repo.get_account(ctx, account_id)
+    if account is None:
+        raise FetchError(u"账号不存在")
+    row, creds = _prepare(ctx, account)
     inbox = repo.find_folder(ctx, row["id"], kind="inbox")
     if inbox is None:
         inbox = repo.find_folder(ctx, row["id"], name=u"收件箱")
     if inbox is None:
         raise FetchError(u"账号缺少收件箱文件夹，请重新保存账号配置。")
 
+    folder_key = "pop3:INBOX"
     keep_server = bool(row.get("pop3_keep_server"))
     conn = _pop3_connect(row, creds)
     fetched = 0
@@ -167,7 +171,7 @@ def sync_pop3(ctx, account_id, progress=None):
         if progress:
             progress(u"已连接 POP3", u"服务器上共 %d 封邮件" % count, 0, count)
         pairs = _pop3_uidl_map(conn)
-        known = repo.message_uid_index(ctx, row["id"], inbox["id"])
+        known = repo.message_uid_index(ctx, row["id"], inbox["id"], folder_key=folder_key)
         pending = [item for item in pairs if item[1] not in known]
         if progress:
             progress(u"比对完成", u"发现 %d 封新邮件" % len(pending), 0, max(1, len(pending)))
@@ -175,7 +179,7 @@ def sync_pop3(ctx, account_id, progress=None):
         while pending:
             batch, pending = pending[:POP3_BATCH], pending[POP3_BATCH:]
             for number, uid in batch:
-                if time.time() - started > SYNC_TIME_BUDGET:
+                if (should_stop and should_stop()) or (time.time() - started > SYNC_TIME_BUDGET):
                     pending = []
                     break
                 try:
@@ -198,6 +202,7 @@ def sync_pop3(ctx, account_id, progress=None):
                         raw,
                         blob_key=uid,
                         prefix="p",
+                        folder_key=folder_key,
                     )
                     fetched += 1
                 except Exception as exc:  # 单封邮件失败不影响整体
@@ -215,7 +220,7 @@ def sync_pop3(ctx, account_id, progress=None):
                     )
     finally:
         try:
-            if delete_list and not keep_server:
+            if delete_list and not keep_server and not (should_stop and should_stop()):
                 for number in delete_list:
                     try:
                         conn.dele(number)
@@ -405,12 +410,22 @@ def _folder_sort_key(folder):
 def _map_remote_folders(ctx, row, remote_folders):
     mapping = []
     used_kinds = set()
+    used_local_ids = set()
     sync_all = bool(row.get("imap_sync_all"))
 
     candidates = [f for f in remote_folders if f.get("selectable")]
     candidates.sort(key=_folder_sort_key)
 
     for folder in candidates:
+        # 优先复用此前已绑定同一远端名称的本地文件夹
+        bound = repo.find_folder_by_remote(ctx, row["id"], folder["raw"])
+        if bound is not None and bound["id"] not in used_local_ids:
+            if bound.get("kind") and bound["kind"] != "custom":
+                used_kinds.add(bound["kind"])
+            used_local_ids.add(bound["id"])
+            mapping.append((bound, folder["raw"]))
+            continue
+
         kind = _kind_for_folder(folder)
         if kind and kind in used_kinds:
             kind = None
@@ -418,31 +433,46 @@ def _map_remote_folders(ctx, row, remote_folders):
             continue
         if kind is None:
             kind = "custom"
-        if kind != "custom":
-            used_kinds.add(kind)
 
-        local = repo.find_folder(ctx, row["id"], kind=kind) if kind != "custom" else None
+        local = None
+        if kind != "custom":
+            cand = repo.find_folder(ctx, row["id"], kind=kind)
+            if cand is not None and cand["id"] not in used_local_ids:
+                existing_remote = (cand.get("remote_name") or "").strip()
+                if not existing_remote or existing_remote == folder["raw"]:
+                    local = cand
+                    used_kinds.add(kind)
+                    if existing_remote != folder["raw"]:
+                        ctx.db.update("UPDATE folders SET remote_name = ? WHERE id = ?", (folder["raw"], local["id"]))
+                        local["remote_name"] = folder["raw"]
+            if local is None:
+                if not sync_all:
+                    continue
+                kind = "custom"
+
         if local is None:
-            local_id = repo.create_folder(
-                ctx,
-                row["id"],
-                name=folder["name"] or folder["raw"],
-                kind=kind,
-                remote_name=folder["raw"],
+            local = repo.ensure_remote_custom_folder(
+                ctx, row["id"], display_name=folder["name"] or folder["raw"], remote_name=folder["raw"]
             )
-            local = repo.get_folder(ctx, local_id)
-            if local and kind != "custom" and not local.get("remote_name"):
-                ctx.db.update("UPDATE folders SET remote_name = ? WHERE id = ?", (folder["raw"], local["id"]))
-                local["remote_name"] = folder["raw"]
-        else:
-            ctx.db.update("UPDATE folders SET remote_name = ? WHERE id = ?", (folder["raw"], local["id"]))
-            local["remote_name"] = folder["raw"]
-        mapping.append((local, folder["raw"]))
+        if local is not None and local["id"] not in used_local_ids:
+            used_local_ids.add(local["id"])
+            mapping.append((local, folder["raw"]))
     return mapping
 
 
 def _mailbox_arg(raw_name):
     return _quote_mailbox(raw_name)
+
+
+def _extract_uid_validity(conn):
+    try:
+        _code, values = conn.response("UIDVALIDITY")
+        if values and values[-1]:
+            val = values[-1]
+            return val.decode("ascii", "ignore").strip() if isinstance(val, bytes) else str(val).strip()
+    except Exception:
+        pass
+    return ""
 
 
 def _fetch_full(conn, uid):
@@ -483,10 +513,21 @@ def _parse_flag_batch(data):
     return result
 
 
-def _sync_imap_folder(ctx, row, conn, local, remote_name, progress, counter):
+def _sync_imap_folder(ctx, row, conn, local, remote_name, progress, counter, should_stop=None):
     typ, data = conn.select(_mailbox_arg(remote_name), readonly=True)
     if typ != "OK":
         raise FetchError(u"无法打开文件夹 %s：%s" % (local["name"], data))
+    folder_key = "imap:" + str(remote_name)
+    uv = _extract_uid_validity(conn)
+    if uv:
+        reset = repo.update_folder_uid_validity(ctx, row["id"], local["id"], folder_key, uv)
+        if reset:
+            repo.add_log(
+                ctx,
+                "info",
+                "imap",
+                u"文件夹 %s 的 UIDVALIDITY 已变化（新值 %s），正在重建增量索引" % (local["name"], uv),
+            )
     try:
         typ, data = conn.uid("search", None, "ALL")
     except imaplib.IMAP4.error as exc:
@@ -496,7 +537,7 @@ def _sync_imap_folder(ctx, row, conn, local, remote_name, progress, counter):
     raw_uids = data[0].split() if data and data[0] else []
     uids = [item.decode("ascii", "replace") for item in raw_uids]
 
-    known = repo.message_uid_index(ctx, row["id"], local["id"])
+    known = repo.message_uid_index(ctx, row["id"], local["id"], folder_key=folder_key)
     pending = [uid for uid in uids if uid not in known]
     fetched = 0
     failed = 0
@@ -505,7 +546,7 @@ def _sync_imap_folder(ctx, row, conn, local, remote_name, progress, counter):
     while pending:
         batch, pending = pending[:IMAP_BATCH], pending[IMAP_BATCH:]
         for uid in batch:
-            if time.time() - started > SYNC_TIME_BUDGET:
+            if (should_stop and should_stop()) or (time.time() - started > SYNC_TIME_BUDGET):
                 return fetched, failed
             raw, flags = _fetch_full(conn, uid)
             if raw is None:
@@ -528,6 +569,8 @@ def _sync_imap_folder(ctx, row, conn, local, remote_name, progress, counter):
                     remote_flags=flags or "",
                     blob_key=uid,
                     prefix="i",
+                    folder_key=folder_key,
+                    uid_validity=uv,
                 )
                 fetched += 1
             except Exception as exc:
@@ -575,8 +618,11 @@ def _refresh_imap_flags(ctx, conn, row, local):
     return changed
 
 
-def sync_imap(ctx, account_id, progress=None):
-    row, creds = _prepare(ctx, repo.get_account(ctx, account_id))
+def sync_imap(ctx, account_id, progress=None, should_stop=None):
+    account = repo.get_account(ctx, account_id)
+    if account is None:
+        raise FetchError(u"账号不存在")
+    row, creds = _prepare(ctx, account)
     conn = _imap_connect(row, creds)
     fetched = 0
     failed = 0
@@ -594,16 +640,21 @@ def sync_imap(ctx, account_id, progress=None):
 
         counter = [0, 0]
         for local, remote_name in mapping:
+            if should_stop and should_stop():
+                break
             if not local.get("is_synced", 1):
                 continue
             counter[0] = fetched + failed
             counter[1] = fetched + failed + IMAP_BATCH
             try:
-                new_count, fail_count = _sync_imap_folder(ctx, row, conn, local, remote_name, progress, counter)
+                new_count, fail_count = _sync_imap_folder(
+                    ctx, row, conn, local, remote_name, progress, counter, should_stop=should_stop
+                )
                 fetched += new_count
                 failed += fail_count
                 folders_synced += 1
-                _refresh_imap_flags(ctx, conn, row, local)
+                if not (should_stop and should_stop()):
+                    _refresh_imap_flags(ctx, conn, row, local)
             except FetchError as exc:
                 failed += 1
                 repo.add_log(ctx, "warn", "imap", u"文件夹 %s 同步失败：%s" % (local["name"], exc))
@@ -632,7 +683,7 @@ def test_incoming(ctx, payload):
     if row.get("id") and (not row.get("in_password")):
         stored = repo.get_account(ctx, row["id"])
         if stored:
-            row["in_password"] = repo.decrypt_secret(ctx, stored.get("in_password"))
+            row["in_password"] = repo.decrypt_secret(ctx, stored.get("in_password"), strict=True)
     creds = {
         "user": (row.get("in_user") or row.get("email") or "").strip(),
         "password": row.get("in_password") or "",

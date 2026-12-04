@@ -22,6 +22,8 @@ class SyncManager(object):
         self._thread = None
         self._guard = threading.Lock()
         self._busy = set()
+        self._cancelled = set()
+        self._workers = {}
 
     # ---------------------------------------------------------------- 生命周期
     def start(self):
@@ -33,18 +35,48 @@ class SyncManager(object):
 
     def stop(self):
         self._stop.set()
+        with self._guard:
+            workers = list(self._workers.values())
+            self._cancelled.update(self._busy)
         thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout=5)
+        for worker in workers:
+            if worker.is_alive():
+                worker.join(timeout=2)
+
+    def cancel_and_wait(self, account_id, timeout=10):
+        """在删除账号前请求中止该账号正在运行的同步任务并等待线程退出。"""
+        account_id = int(account_id)
+        with self._guard:
+            self._cancelled.add(account_id)
+            worker = self._workers.get(account_id)
+        if worker and worker.is_alive() and worker is not threading.current_thread():
+            worker.join(timeout=timeout)
+        with self._guard:
+            self._cancelled.discard(account_id)
+
+    def is_cancelled(self, account_id):
+        if self._stop.is_set():
+            return True
+        with self._guard:
+            return int(account_id) in self._cancelled
 
     # ---------------------------------------------------------------- 调度
     def _loop(self):
         # 启动稍作等待，避免与服务启动争抢资源
         if self._stop.wait(8):
             return
+        last_cleanup = 0
         while not self._stop.wait(self.tick):
             try:
                 self.tick_once()
+                now = time.time()
+                if now - last_cleanup > 3600:
+                    last_cleanup = now
+                    cleanup_fn = getattr(self.ctx, "cleanup_temp_exports", None)
+                    if callable(cleanup_fn):
+                        cleanup_fn()
             except Exception as exc:  # 调度线程不允许异常退出
                 try:
                     repo.add_log(self.ctx, "error", "scheduler", u"调度异常：%s" % exc)
@@ -67,12 +99,14 @@ class SyncManager(object):
     def trigger(self, account_id, manual=False):
         account_id = int(account_id)
         with self._guard:
-            if account_id in self._busy:
+            if account_id in self._busy or self._stop.is_set():
                 return False
             self._busy.add(account_id)
-        thread = threading.Thread(
-            target=self._run, args=(account_id, manual), name="fnmail-sync-%d" % account_id, daemon=True
-        )
+            self._cancelled.discard(account_id)
+            thread = threading.Thread(
+                target=self._run, args=(account_id, manual), name="fnmail-sync-%d" % account_id, daemon=True
+            )
+            self._workers[account_id] = thread
         thread.start()
         return True
 
@@ -127,33 +161,41 @@ class SyncManager(object):
             state["current"] = int(current or 0)
             state["total"] = int(total or 0)
 
+        def should_stop():
+            return self.is_cancelled(account_id)
+
         try:
             account = repo.get_account(ctx, account_id)
-            if account is None:
-                raise mailfetch.FetchError(u"账号已被删除")
+            if account is None or should_stop():
+                raise mailfetch.FetchError(u"账号已被删除或同步已中止")
             repo.set_account_sync_state(ctx, account_id, "running", u"正在收取邮件…")
             if (account.get("protocol") or "pop3").lower() == "imap":
-                result = mailfetch.sync_imap(ctx, account_id, progress=progress)
+                result = mailfetch.sync_imap(ctx, account_id, progress=progress, should_stop=should_stop)
             else:
-                result = mailfetch.sync_pop3(ctx, account_id, progress=progress)
+                result = mailfetch.sync_pop3(ctx, account_id, progress=progress, should_stop=should_stop)
 
-            state["result"] = result
-            summary = _summary(result)
-            repo.set_account_sync_state(ctx, account_id, "ok", summary)
-            repo.add_log(ctx, "info", "sync", u"账号 #%d 收取完成：%s" % (account_id, summary))
+            if repo.get_account(ctx, account_id) is not None:
+                state["result"] = result
+                summary = _summary(result)
+                repo.set_account_sync_state(ctx, account_id, "ok", summary)
+                repo.add_log(ctx, "info", "sync", u"账号 #%d 收取完成：%s" % (account_id, summary))
         except Exception as exc:
             message = mailfetch.friendly_error(exc)
             state["error"] = message
-            repo.set_account_sync_state(ctx, account_id, "error", "", message)
-            repo.add_log(ctx, "error", "sync", u"账号 #%d 收取失败：%s" % (account_id, message))
+            if repo.get_account(ctx, account_id) is not None:
+                repo.set_account_sync_state(ctx, account_id, "error", "", message)
+                repo.add_log(ctx, "error", "sync", u"账号 #%d 收取失败：%s" % (account_id, message))
         finally:
             state["running"] = False
             state["stage"] = u"完成" if not state["error"] else u"失败"
             state["finished"] = int(time.time())
             with self._guard:
                 self._busy.discard(account_id)
+                self._workers.pop(account_id, None)
+                self._cancelled.discard(account_id)
             try:
                 repo.trim_logs(ctx)
+                ctx.db.close()
             except Exception:
                 pass
 

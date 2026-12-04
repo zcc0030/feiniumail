@@ -1,10 +1,25 @@
 #!/bin/bash
-# 卸载前：停止服务
+# 卸载前：停止服务（复用 cmd/main stop 连带清理 runuser 子进程并等待端口释放）
 set -u
 
 PKGVAR="${TRIM_PKGVAR:-/var/apps/fnmail/var}"
-PIDFILE="$PKGVAR/fnmail.pid"
+SELF_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+MAIN=""
+for cand in "$SELF_DIR/main" "/var/apps/fnmail/cmd/main"; do
+    if [ -f "$cand" ]; then
+        chmod +x "$cand" 2>/dev/null || true
+        if [ -x "$cand" ]; then
+            MAIN="$cand"
+            break
+        fi
+    fi
+done
+if [ -n "$MAIN" ]; then
+    "$MAIN" stop >/dev/null 2>&1 || true
+    exit 0
+fi
 
+PIDFILE="$PKGVAR/fnmail.pid"
 pid=""
 if [ -f "$PIDFILE" ]; then
     pid="$(cat "$PIDFILE" 2>/dev/null)"

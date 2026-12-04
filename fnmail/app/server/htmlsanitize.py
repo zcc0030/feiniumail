@@ -47,51 +47,85 @@ ALLOWED_ATTRS = {
 }
 
 SAFE_SCHEMES = ("http://", "https://", "mailto:", "tel:", "ftp://")
-CSS_URL = re.compile(r"url\s*\([^)]*\)", re.I)
-CSS_BAD = re.compile(r"(expression\s*\(|behaviou?r\s*:|javascript\s*:)", re.I)
-STYLE_AT_IMPORT = re.compile(r"@import[^;]*;", re.I)
+CSS_HEX_ESCAPE = re.compile(r"\\([0-9a-fA-F]{1,6})\s?")
+CSS_GENERIC_ESCAPE = re.compile(r"\\([^\r\n\f0-9a-fA-F])")
+CSS_COMMENT = re.compile(r"/\*[\s\S]*?\*/")
+CSS_URL = re.compile(r"url\s*\((?:\"[^\"]*\"|'[^']*'|[^)])*\)", re.I)
+CSS_BAD = re.compile(r"(expression\s*\(|behaviou?r\s*:|javascript\s*:|vbscript\s*:|-moz-binding\s*:)", re.I)
+STYLE_AT_IMPORT = re.compile(r"@import\b[^;{]*(?:;|\{[^\}]*\})", re.I)
+QUOTE_POS_STYLE = re.compile(r"\b(?:position\s*:\s*(?:fixed|absolute|sticky)|z-index\s*:[^;]+)", re.I)
 
 
-def _clean_style_value(value):
-    value = CSS_URL.sub("", value or "")
+def _unescape_css(css):
+    if not css:
+        return ""
+    text = CSS_COMMENT.sub("", css)
+
+    def _hex_sub(match):
+        try:
+            code = int(match.group(1), 16)
+            if 0x20 <= code <= 0x10FFFF:
+                return chr(code)
+        except Exception:
+            pass
+        return ""
+
+    text = CSS_HEX_ESCAPE.sub(_hex_sub, text)
+    text = CSS_GENERIC_ESCAPE.sub(r"\1", text)
+    return text
+
+
+def _clean_style_value(value, for_quote=False):
+    value = _unescape_css(value or "")
+    value = CSS_URL.sub("", value)
     value = CSS_BAD.sub("", value)
+    if for_quote:
+        value = QUOTE_POS_STYLE.sub("", value)
     return value.strip()
 
 
 def _clean_style_block(css):
-    css = STYLE_AT_IMPORT.sub("", css or "")
+    css = _unescape_css(css or "")
+    css = STYLE_AT_IMPORT.sub("", css)
     css = CSS_URL.sub("none", css)
     css = CSS_BAD.sub("", css)
     return css
 
 
-def _check_url(value):
+def _check_url(value, allow_relative=False):
     value = (value or "").strip()
-    lowered = value.lower().replace("\t", "").replace("\n", "").replace("\r", "")
-    lowered = re.sub(r"[\x00-\x20]", "", lowered)
-    if lowered.startswith("javascript:") or lowered.startswith("vbscript:"):
+    if not value:
+        return None
+    lowered = re.sub(r"[\x00-\x20]", "", value.lower())
+    if lowered.startswith(("javascript:", "vbscript:", "file:", "blob:", "filesystem:")):
         return None
     if lowered.startswith("data:"):
-        if lowered.startswith("data:image/"):
+        # 仅允许非 SVG 位图 data URI，避免 data:image/svg+xml 携带内联脚本或伪造界面
+        if lowered.startswith(("data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp", "data:image/bmp")):
             return value
         return None
     if lowered.startswith("cid:"):
         return value
+    if lowered.startswith("//"):
+        return "https:" + value
     for scheme in SAFE_SCHEMES:
         if lowered.startswith(scheme):
             return value
+    if lowered.startswith("#"):
+        return value
     if ":" in lowered.split("/")[0].split("?")[0].split("#")[0]:
         return None
-    return value
+    return value if allow_relative else None
 
 
 class MailHTMLSanitizer(HTMLParser):
-    def __init__(self, allow_images=False, cid_map=None, message_id=None, url_suffix=""):
+    def __init__(self, allow_images=False, cid_map=None, message_id=None, url_suffix="", for_quote=False):
         HTMLParser.__init__(self, convert_charrefs=True)
         self.allow_images = bool(allow_images)
         self.cid_map = cid_map or {}
         self.message_id = message_id
         self.url_suffix = url_suffix or ""
+        self.for_quote = bool(for_quote)
         self.parts = []
         self.stack = []
         self.skip_depth = 0
@@ -101,13 +135,15 @@ class MailHTMLSanitizer(HTMLParser):
 
     # --- 工具 ---
     def _url_for_cid(self, cid):
+        if self.for_quote:
+            return None
         index = self.cid_map.get(cid.strip().lower())
         if index is None:
             return None
         return "/api/messages/%s/parts/%s%s" % (self.message_id, index, self.url_suffix)
 
     def _rewrite_src(self, value):
-        checked = _check_url(value)
+        checked = _check_url(value, allow_relative=False)
         if checked is None:
             return None, False
         lowered = checked.lower()
@@ -116,12 +152,14 @@ class MailHTMLSanitizer(HTMLParser):
             return mapped, False
         if lowered.startswith("data:"):
             return checked, False
-        if lowered.startswith("http://") or lowered.startswith("https://") or lowered.startswith("//"):
+        if lowered.startswith("http://") or lowered.startswith("https://"):
             if self.allow_images:
                 return checked, False
             self.blocked_count += 1
             if len(self.remote_images) < 50 and checked not in self.remote_images:
                 self.remote_images.append(checked)
+            if self.for_quote:
+                return None, False
             return PLACEHOLDER_GIF, True
         return None, False
 
@@ -135,9 +173,10 @@ class MailHTMLSanitizer(HTMLParser):
         if self.skip_depth:
             return
         if tag == "style":
-            # <style> 开标签必须一并输出：若只保留 CSS 内容与 </style>，
-            # 浏览器会把这段声明当成正文纯文本显示出来（邮件里出现
-            # “body { line-height: 1.5; }” 这类提示就是这个原因）。
+            if self.for_quote:
+                # 写信编辑器直接嵌在主页面 DOM 中，丢弃 <style> 块以防污染宿主全局样式
+                self.skip_depth += 1
+                return
             self.parts.append("<style>")
             self.in_style += 1
             return
@@ -145,15 +184,18 @@ class MailHTMLSanitizer(HTMLParser):
             return
 
         out_attrs = []
+        has_src = False
         for name, value in attrs:
             name = (name or "").lower()
-            if name not in ALLOWED_ATTRS:
+            if name not in ALLOWED_ATTRS or name in ("target", "rel"):
+                continue
+            if self.for_quote and name in ("id", "class"):
                 continue
             if name.startswith("on"):
                 continue
             value = value if value is not None else ""
             if name == "style":
-                cleaned = _clean_style_value(value)
+                cleaned = _clean_style_value(value, for_quote=self.for_quote)
                 if cleaned:
                     out_attrs.append(("style", cleaned))
                 continue
@@ -162,12 +204,13 @@ class MailHTMLSanitizer(HTMLParser):
                     new_value, blocked = self._rewrite_src(value)
                     if new_value is None:
                         continue
+                    has_src = True
                     if blocked:
                         out_attrs.append(("data-fnmail-remote", value))
                         out_attrs.append(("class", "fnmail-blocked-img"))
                     out_attrs.append(("src", new_value))
                     continue
-                checked = _check_url(value)
+                checked = _check_url(value, allow_relative=False)
                 if checked is None:
                     continue
                 out_attrs.append(("href", checked))
@@ -175,6 +218,9 @@ class MailHTMLSanitizer(HTMLParser):
                 out_attrs.append(("rel", "noopener noreferrer nofollow"))
                 continue
             out_attrs.append((name, value))
+
+        if tag == "img" and not has_src:
+            return
 
         self.parts.append("<" + tag)
         for name, value in out_attrs:
@@ -190,7 +236,7 @@ class MailHTMLSanitizer(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag in DROP_TAGS:
+        if tag in DROP_TAGS or (tag == "style" and self.for_quote):
             if self.skip_depth:
                 self.skip_depth -= 1
             return
@@ -239,6 +285,9 @@ class MailHTMLSanitizer(HTMLParser):
         return "".join(self.parts)
 
     def close_all(self):
+        if self.in_style:
+            self.in_style = 0
+            self.parts.append("</style>")
         while self.stack:
             top = self.stack.pop()
             self.parts.append("</%s>" % top)
@@ -257,10 +306,14 @@ pre,code{white-space:pre-wrap;font-family:ui-monospace,SFMono-Regular,Menlo,Cons
 """
 
 
-def sanitize_mail_html(raw_html, allow_images=False, cid_map=None, message_id=None, url_suffix=""):
+def sanitize_mail_html(raw_html, allow_images=False, cid_map=None, message_id=None, url_suffix="", for_quote=False):
     """返回 (净化后的正文片段, 被拦截的外链图片列表)。"""
     parser = MailHTMLSanitizer(
-        allow_images=allow_images, cid_map=cid_map, message_id=message_id, url_suffix=url_suffix
+        allow_images=allow_images,
+        cid_map=cid_map,
+        message_id=message_id,
+        url_suffix=url_suffix,
+        for_quote=for_quote,
     )
     try:
         parser.feed(raw_html or "")

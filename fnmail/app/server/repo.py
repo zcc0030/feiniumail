@@ -60,10 +60,14 @@ def _encrypt_secret(ctx, value):
     return security.encrypt_str(ctx.secret, value or "")
 
 
-def decrypt_secret(ctx, value):
+def decrypt_secret(ctx, value, strict=False):
+    if not value:
+        return ""
     try:
-        return security.decrypt_str(ctx.secret, value or "")
+        return security.decrypt_str(ctx.secret, value)
     except ValueError:
+        if strict:
+            raise
         return ""
 
 
@@ -86,8 +90,8 @@ def account_for_client(ctx, row):
 
 def account_credentials(ctx, row):
     """返回可用的收/发凭据（明文密码）。"""
-    password = decrypt_secret(ctx, row.get("in_password"))
-    out_password = decrypt_secret(ctx, row.get("out_password"))
+    password = decrypt_secret(ctx, row.get("in_password"), strict=True)
+    out_password = decrypt_secret(ctx, row.get("out_password"), strict=True)
     user = row.get("in_user") or row.get("email") or ""
     out_user = row.get("out_user") or user
     if row.get("out_use_in_auth") and not out_password:
@@ -197,7 +201,19 @@ def update_account(ctx, account_id, payload):
     if not sets:
         return False
     args.append(int(account_id))
-    ctx.db.update("UPDATE accounts SET %s WHERE id = ?" % ", ".join(sets), args)
+    new_proto = str(payload.get("protocol") or row.get("protocol") or "pop3").lower()
+    new_host = str(payload.get("in_host") if "in_host" in payload else (row.get("in_host") or "")).strip().lower()
+    proto_or_host_changed = (
+        new_proto != str(row.get("protocol") or "pop3").lower()
+        or (new_host and new_host != str(row.get("in_host") or "").strip().lower())
+    )
+    with ctx.db.transaction():
+        ctx.db.update("UPDATE accounts SET %s WHERE id = ?" % ", ".join(sets), args)
+        if proto_or_host_changed:
+            # 切换收信协议或服务器后，旧服务器的 UID 序列已不再适用；清空后依赖 Message-ID 自动去重
+            ctx.db.execute("UPDATE messages SET uid = '' WHERE account_id = ?", (int(account_id),))
+            ctx.db.execute("UPDATE folders SET uid_validity = '' WHERE account_id = ?", (int(account_id),))
+            ctx.db.execute("DELETE FROM synced_uids WHERE account_id = ?", (int(account_id),))
     if str(payload.get("protocol") or "") in ("pop3", "imap"):
         ensure_account_folders(ctx, account_id)
     return True
@@ -205,16 +221,32 @@ def update_account(ctx, account_id, payload):
 
 def delete_account(ctx, account_id, purge=False):
     account_id = int(account_id)
-    rows = ctx.db.query("SELECT eml_path FROM messages WHERE account_id = ?", (account_id,))
-    for row in rows:
+    if getattr(ctx, "sync_manager", None) is not None:
+        try:
+            ctx.sync_manager.cancel_and_wait(account_id)
+        except Exception:
+            pass
+    msg_rows = ctx.db.query("SELECT id, eml_path FROM messages WHERE account_id = ?", (account_id,))
+    cleanup_msg_fn = getattr(ctx, "cleanup_message_exports", None)
+    for row in msg_rows:
         try:
             ctx.blobs.remove(row["eml_path"])
         except Exception:
             pass
-    ctx.db.execute("DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?)", (account_id,))
-    ctx.db.execute("DELETE FROM messages WHERE account_id = ?", (account_id,))
-    ctx.db.execute("DELETE FROM folders WHERE account_id = ?", (account_id,))
-    ctx.db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+        if callable(cleanup_msg_fn):
+            try:
+                cleanup_msg_fn(row["id"])
+            except Exception:
+                pass
+    with ctx.db.transaction():
+        ctx.db.execute("DELETE FROM synced_uids WHERE account_id = ?", (account_id,))
+        ctx.db.execute(
+            "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?)",
+            (account_id,),
+        )
+        ctx.db.execute("DELETE FROM messages WHERE account_id = ?", (account_id,))
+        ctx.db.execute("DELETE FROM folders WHERE account_id = ?", (account_id,))
+        ctx.db.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
     if purge:
         try:
             ctx.blobs.remove_account(account_id)
@@ -238,13 +270,15 @@ def ensure_account_folders(ctx, account_id):
     account_id = int(account_id)
     existing = ctx.db.query("SELECT name, kind FROM folders WHERE account_id = ?", (account_id,))
     names = set(row["name"] for row in existing)
-    for name, kind, sort in DEFAULT_FOLDERS:
-        if name in names:
-            continue
-        ctx.db.insert(
-            "INSERT INTO folders(account_id, name, kind, sort, created_at) VALUES(?,?,?,?,?)",
-            (account_id, name, kind, sort, now_ts()),
-        )
+    kinds = set(row["kind"] for row in existing if row["kind"] != "custom")
+    with ctx.db.transaction():
+        for name, kind, sort in DEFAULT_FOLDERS:
+            if kind in kinds or name in names:
+                continue
+            ctx.db.insert(
+                "INSERT INTO folders(account_id, name, kind, sort, created_at) VALUES(?,?,?,?,?)",
+                (account_id, name, kind, sort, now_ts()),
+            )
     return list_folders(ctx, account_id=account_id)
 
 
@@ -291,6 +325,44 @@ def find_folder(ctx, account_id, kind=None, name=None):
     return None
 
 
+def find_folder_by_remote(ctx, account_id, remote_name):
+    if not remote_name:
+        return None
+    return ctx.db.query_one(
+        "SELECT * FROM folders WHERE account_id = ? AND remote_name = ? ORDER BY id ASC LIMIT 1",
+        (int(account_id), str(remote_name)),
+    )
+
+
+def ensure_remote_custom_folder(ctx, account_id, display_name, remote_name):
+    """确保 IMAP 自定义文件夹与本地文件夹一一对应，避免重名混用同一 folder_id。"""
+    account_id = int(account_id)
+    existing_remote = find_folder_by_remote(ctx, account_id, remote_name)
+    if existing_remote is not None:
+        return existing_remote
+
+    base_name = (display_name or remote_name or u"自定义文件夹").strip()
+    by_name = ctx.db.query_one(
+        "SELECT * FROM folders WHERE account_id = ? AND name = ?", (account_id, base_name)
+    )
+    if by_name is None:
+        folder_id = create_folder(ctx, account_id, name=base_name, kind="custom", remote_name=remote_name)
+        return get_folder(ctx, folder_id)
+    if by_name.get("kind") == "custom" and not by_name.get("remote_name"):
+        ctx.db.update("UPDATE folders SET remote_name = ? WHERE id = ?", (remote_name, by_name["id"]))
+        by_name["remote_name"] = remote_name
+        return by_name
+
+    # 与系统文件夹或另一远端文件夹同名时追加可辨识后缀
+    suffix = 2
+    candidate = "%s (%s)" % (base_name, remote_name)
+    while ctx.db.query_one("SELECT id FROM folders WHERE account_id = ? AND name = ?", (account_id, candidate)):
+        candidate = "%s (%d)" % (base_name, suffix)
+        suffix += 1
+    folder_id = create_folder(ctx, account_id, name=candidate, kind="custom", remote_name=remote_name)
+    return get_folder(ctx, folder_id)
+
+
 def create_folder(ctx, account_id, name, kind="custom", remote_name="", is_synced=1):
     name = (name or "").strip()
     if not name:
@@ -302,11 +374,11 @@ def create_folder(ctx, account_id, name, kind="custom", remote_name="", is_synce
     if exists:
         return exists["id"]
     max_sort = ctx.db.scalar(
-        "SELECT MAX(sort) FROM folders WHERE account_id = ? AND kind = 'custom'", (account_id,), 0
+        "SELECT MAX(sort) FROM folders WHERE account_id = ? AND kind = 'custom'", (account_id,), 100
     )
     return ctx.db.insert(
         "INSERT INTO folders(account_id, name, kind, remote_name, is_synced, sort, created_at) VALUES(?,?,?,?,?,?,?)",
-        (account_id, name, kind, remote_name or "", 1 if is_synced else 0, int(max_sort or 0) + 1, now_ts()),
+        (account_id, name, kind, remote_name or "", 1 if is_synced else 0, max(100, int(max_sort or 100)) + 1, now_ts()),
     )
 
 
@@ -314,6 +386,15 @@ def rename_folder(ctx, folder_id, name):
     name = (name or "").strip()
     if not name:
         raise ValueError("文件夹名称不能为空")
+    folder = get_folder(ctx, folder_id)
+    if folder is None:
+        raise ValueError("文件夹不存在")
+    dup = ctx.db.query_one(
+        "SELECT id FROM folders WHERE account_id = ? AND name = ? AND id <> ?",
+        (folder["account_id"], name, int(folder_id)),
+    )
+    if dup:
+        raise ValueError("已存在同名文件夹")
     ctx.db.update("UPDATE folders SET name = ? WHERE id = ?", (name, int(folder_id)))
     return True
 
@@ -323,46 +404,161 @@ def delete_folder(ctx, folder_id):
     folder = get_folder(ctx, folder_id)
     if folder is None:
         return False
-    if folder["kind"] in ("inbox", "sent", "drafts"):
+    if folder["kind"] in ("inbox", "sent", "drafts", "junk", "trash"):
         raise ValueError("系统文件夹不可删除")
-    rows = ctx.db.query("SELECT eml_path FROM messages WHERE folder_id = ?", (folder_id,))
-    for row in rows:
-        try:
-            ctx.blobs.remove(row["eml_path"])
-        except Exception:
-            pass
-    ctx.db.execute(
-        "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?)", (folder_id,)
-    )
-    ctx.db.execute("DELETE FROM messages WHERE folder_id = ?", (folder_id,))
+    empty_folder(ctx, folder_id)
     ctx.db.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
     return True
 
 
 def empty_folder(ctx, folder_id):
     folder_id = int(folder_id)
-    rows = ctx.db.query("SELECT eml_path FROM messages WHERE folder_id = ?", (folder_id,))
+    folder = get_folder(ctx, folder_id)
+    if folder is None:
+        return 0
+    account = get_account(ctx, folder["account_id"])
+    fkey = remote_folder_key((account or {}).get("protocol"), folder)
+    uv = folder.get("uid_validity") or ""
+    rows = ctx.db.query("SELECT id, uid, is_draft, eml_path FROM messages WHERE folder_id = ?", (folder_id,))
+    cleanup_msg_fn = getattr(ctx, "cleanup_message_exports", None)
     for row in rows:
         try:
             ctx.blobs.remove(row["eml_path"])
         except Exception:
             pass
-    ctx.db.execute(
-        "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?)", (folder_id,)
-    )
-    count = ctx.db.update("DELETE FROM messages WHERE folder_id = ?", (folder_id,))
+        if callable(cleanup_msg_fn):
+            try:
+                cleanup_msg_fn(row["id"])
+            except Exception:
+                pass
+    with ctx.db.transaction():
+        for row in rows:
+            if row.get("uid") and not row.get("is_draft"):
+                record_synced_uid(ctx, folder["account_id"], fkey, row["uid"], uv)
+        ctx.db.execute(
+            "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?)",
+            (folder_id,),
+        )
+        count = ctx.db.update("DELETE FROM messages WHERE folder_id = ?", (folder_id,))
     return count
+
+
+# --------------------------------------------------------------------------- 远端 UID 墓碑与增量索引
+
+
+def remote_folder_key(protocol, folder_row):
+    if (protocol or "pop3").lower() == "pop3":
+        return "pop3:INBOX"
+    folder_row = folder_row or {}
+    remote = (folder_row.get("remote_name") or "").strip()
+    if not remote and folder_row.get("kind") == "inbox":
+        remote = "INBOX"
+    return "imap:" + (remote or ("folder-%s" % folder_row.get("id", 0)))
+
+
+def record_synced_uid(ctx, account_id, folder_key, uid, uid_validity=""):
+    if not uid or not folder_key:
+        return
+    ctx.db.execute(
+        """
+        INSERT INTO synced_uids(account_id, folder_key, uid_validity, uid, created_at)
+        VALUES(?,?,?,?,?)
+        ON CONFLICT(account_id, folder_key, uid) DO UPDATE SET
+            uid_validity = CASE WHEN excluded.uid_validity <> '' THEN excluded.uid_validity ELSE synced_uids.uid_validity END
+        """,
+        (int(account_id), str(folder_key), str(uid_validity or ""), str(uid), now_ts()),
+    )
+
+
+def record_message_tombstone(ctx, message_row):
+    if not message_row or not message_row.get("uid") or message_row.get("is_draft"):
+        return
+    account = get_account(ctx, message_row["account_id"])
+    folder = get_folder(ctx, message_row["folder_id"])
+    fkey = remote_folder_key((account or {}).get("protocol"), folder)
+    record_synced_uid(ctx, message_row["account_id"], fkey, message_row["uid"], (folder or {}).get("uid_validity") or "")
+
+
+def backfill_synced_uids(ctx):
+    """一次性把历史存量邮件的远端 UID 回填进墓碑表，确保老邮件被删除/移动后不会重新收取。"""
+    if ctx.db.meta_get("synced_uids_backfill_v1"):
+        return 0
+    rows = ctx.db.query(
+        """
+        SELECT m.account_id, m.folder_id, m.uid, f.remote_name, f.kind, f.uid_validity, a.protocol
+        FROM messages m
+        JOIN folders f ON f.id = m.folder_id
+        LEFT JOIN accounts a ON a.id = m.account_id
+        WHERE m.uid <> '' AND m.is_draft = 0
+        """
+    )
+    stamp = now_ts()
+    batch = []
+    for row in rows:
+        fkey = remote_folder_key(row.get("protocol"), row)
+        batch.append((int(row["account_id"]), fkey, row.get("uid_validity") or "", str(row["uid"]), stamp))
+    with ctx.db.transaction():
+        if batch:
+            ctx.db.executemany(
+                "INSERT OR IGNORE INTO synced_uids(account_id, folder_key, uid_validity, uid, created_at) VALUES(?,?,?,?,?)",
+                batch,
+            )
+        ctx.db.meta_set("synced_uids_backfill_v1", "1")
+    return len(batch)
+
+
+def update_folder_uid_validity(ctx, account_id, folder_id, folder_key, new_uv):
+    """检查并更新 IMAP 文件夹的 UIDVALIDITY；发生变更时重置旧 UID 绑定并返回 True。"""
+    new_uv = str(new_uv or "").strip()
+    if not new_uv:
+        return False
+    folder = get_folder(ctx, folder_id)
+    if folder is None:
+        return False
+    old_uv = (folder.get("uid_validity") or "").strip()
+    if not old_uv:
+        with ctx.db.transaction():
+            ctx.db.update("UPDATE folders SET uid_validity = ? WHERE id = ?", (new_uv, int(folder_id)))
+            ctx.db.update(
+                "UPDATE synced_uids SET uid_validity = ? WHERE account_id = ? AND folder_key = ? AND uid_validity = ''",
+                (new_uv, int(account_id), str(folder_key)),
+            )
+        return False
+    if old_uv != new_uv:
+        with ctx.db.transaction():
+            ctx.db.execute(
+                "DELETE FROM synced_uids WHERE account_id = ? AND folder_key = ?",
+                (int(account_id), str(folder_key)),
+            )
+            ctx.db.execute(
+                "UPDATE messages SET uid = '' WHERE account_id = ? AND folder_id = ?",
+                (int(account_id), int(folder_id)),
+            )
+            ctx.db.update("UPDATE folders SET uid_validity = ? WHERE id = ?", (new_uv, int(folder_id)))
+        return True
+    return False
 
 
 # --------------------------------------------------------------------------- 邮件
 
 
-def message_uid_index(ctx, account_id, folder_id):
+def message_uid_index(ctx, account_id, folder_id, folder_key=None):
     rows = ctx.db.query(
         "SELECT uid FROM messages WHERE account_id = ? AND folder_id = ? AND uid <> ''",
         (int(account_id), int(folder_id)),
     )
-    return set(row["uid"] for row in rows)
+    known = set(row["uid"] for row in rows)
+    if folder_key is None:
+        account = get_account(ctx, account_id)
+        folder = get_folder(ctx, folder_id)
+        folder_key = remote_folder_key((account or {}).get("protocol"), folder)
+    if folder_key:
+        synced = ctx.db.query(
+            "SELECT uid FROM synced_uids WHERE account_id = ? AND folder_key = ?",
+            (int(account_id), str(folder_key)),
+        )
+        known.update(row["uid"] for row in synced)
+    return known
 
 
 def folder_uids(ctx, account_id, folder_id, limit=400):
@@ -398,7 +594,10 @@ def get_message_by_message_id(ctx, account_id, folder_id, message_id):
 
 
 def store_message(ctx, account_id, folder_id, folder_kind, uid, parsed, raw, is_read=0, is_starred=0,
-                  is_draft=0, remote_flags="", blob_key=None, prefix=None, stamp=None):
+                  is_draft=0, remote_flags="", blob_key=None, prefix=None, stamp=None,
+                  folder_key=None, uid_validity="", bcc_override=None):
+    import mailparser
+
     account_id = int(account_id)
     folder_id = int(folder_id)
     existing = None
@@ -408,109 +607,117 @@ def store_message(ctx, account_id, folder_id, folder_kind, uid, parsed, raw, is_
     # 通常也会在它自己的「已发送」里留一份；IMAP 同步把服务器那份收回来时，两者的
     # Message-ID 完全相同，但本地那份没有 uid，只按 uid 去重就漏掉了，
     # 于是同一封邮件在「已发送」里显示两次。这里再按 Message-ID 归并一次。
-    if existing is None:
+    if existing is None and not is_draft:
         existing = get_message_by_message_id(ctx, account_id, folder_id, parsed.get("message_id"))
     date_ts = int(parsed.get("date_ts") or 0) or now_ts()
+    eml_stamp = int(stamp or date_ts or now_ts())
     from_list = parsed.get("from_list") or []
     from_name = from_list[0]["name"] if from_list else ""
     from_addr = from_list[0]["addr"] if from_list else ""
+    source_text = parsed.get("text") or mailparser.strip_html(parsed.get("html") or "")
     preview = parsed.get("preview")
     if preview is None:
-        import mailparser
-
-        source = parsed.get("text") or mailparser.strip_html(parsed.get("html") or "")
-        preview = mailparser.make_preview(source)
+        preview = mailparser.make_preview(source_text)
+    body_text = (source_text or "")[:65536]
     attachments = parsed.get("attachments") or []
+    bcc_list = bcc_override if bcc_override is not None else (parsed.get("bcc_list") or [])
+
+    if uid and not is_draft and folder_key is None:
+        account = get_account(ctx, account_id)
+        folder = get_folder(ctx, folder_id)
+        folder_key = remote_folder_key((account or {}).get("protocol"), folder)
+        if not uid_validity:
+            uid_validity = (folder or {}).get("uid_validity") or ""
 
     if existing is not None:
         message_id = existing["id"]
+        new_rel = None
         if raw is not None and not existing["eml_path"]:
-            rel = ctx.blobs.save_eml(account_id, folder_kind, folder_id, blob_key or uid, raw, stamp, prefix)
-            ctx.db.update("UPDATE messages SET eml_path = ?, size = ? WHERE id = ?", (rel, len(raw), message_id))
-        # 同步回来的副本带着服务器 uid：把它补到本地那条记录上，
-        # 下次同步就能按 uid 直接跳过，不会再重复收取。
-        if uid and not existing["uid"]:
-            ctx.db.update("UPDATE messages SET uid = ? WHERE id = ?", (str(uid), message_id))
-        # 重复归档同一封邮件时只保留「已读 / 星标」的最新有效状态，
-        # 不能用远端标志把用户本地标记的已读覆盖回未读。
-        ctx.db.update(
-            "UPDATE messages SET is_read = ?, is_starred = ?, remote_flags = ? WHERE id = ?",
-            (
-                max(int(existing["is_read"] or 0), 1 if is_read else 0),
-                max(int(existing["is_starred"] or 0), 1 if is_starred else 0),
-                remote_flags or "",
-                message_id,
-            ),
-        )
+            new_rel = ctx.blobs.save_eml(account_id, folder_kind, folder_id, blob_key or uid, raw, eml_stamp, prefix)
+        with ctx.db.transaction():
+            if new_rel is not None:
+                ctx.db.update("UPDATE messages SET eml_path = ?, size = ? WHERE id = ?", (new_rel, len(raw), message_id))
+            if uid and not existing["uid"]:
+                ctx.db.update("UPDATE messages SET uid = ? WHERE id = ?", (str(uid), message_id))
+            if uid and not is_draft and folder_key:
+                record_synced_uid(ctx, account_id, folder_key, uid, uid_validity)
+            # 重复归档同一封邮件时只保留「已读 / 星标」的最新有效状态，
+            # 不能用远端标志把用户本地标记的已读覆盖回未读。
+            ctx.db.update(
+                "UPDATE messages SET is_read = ?, is_starred = ?, remote_flags = ? WHERE id = ?",
+                (
+                    max(int(existing["is_read"] or 0), 1 if is_read else 0),
+                    max(int(existing["is_starred"] or 0), 1 if is_starred else 0),
+                    remote_flags or existing.get("remote_flags") or "",
+                    message_id,
+                ),
+            )
         return message_id, False
 
     rel = ""
     size = len(raw) if raw else 0
     if raw is not None:
-        rel = ctx.blobs.save_eml(account_id, folder_kind, folder_id, blob_key or uid or parsed.get("message_id"),
-                                 raw, stamp, prefix)
+        rel = ctx.blobs.save_eml(
+            account_id, folder_kind, folder_id, blob_key or uid or parsed.get("message_id"), raw, eml_stamp, prefix
+        )
 
-    message_id = ctx.db.insert(
-        """
-        INSERT INTO messages(
-            account_id, folder_id, uid, message_id, subject, from_name, from_addr,
-            to_addrs, cc_addrs, bcc_addrs, reply_to, date_ts, size, has_attach,
-            is_read, is_starred, is_draft, remote_flags, body_preview, eml_path, created_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        (
-            account_id,
-            folder_id,
-            str(uid or ""),
-            parsed.get("message_id") or "",
-            parsed.get("subject") or "",
-            from_name,
-            from_addr,
-            json.dumps(parsed.get("to_list") or [], ensure_ascii=False),
-            json.dumps(parsed.get("cc_list") or [], ensure_ascii=False),
-            json.dumps(parsed.get("bcc_list") or [], ensure_ascii=False),
-            parsed.get("reply_to") or "",
-            date_ts,
-            size,
-            1 if attachments else 0,
-            1 if is_read else 0,
-            1 if is_starred else 0,
-            1 if is_draft else 0,
-            remote_flags or "",
-            preview,
-            rel,
-            now_ts(),
-        ),
-    )
-    for item in attachments:
-        ctx.db.insert(
+    with ctx.db.transaction():
+        message_id = ctx.db.insert(
             """
-            INSERT INTO attachments(message_id, part_index, filename, content_type, size, content_id, is_inline)
-            VALUES(?,?,?,?,?,?,?)
+            INSERT INTO messages(
+                account_id, folder_id, uid, message_id, subject, from_name, from_addr,
+                to_addrs, cc_addrs, bcc_addrs, reply_to, date_ts, size, has_attach,
+                is_read, is_starred, is_draft, remote_flags, body_preview, body_text, eml_path, created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
-                message_id,
-                int(item.get("part_index") or 0),
-                item.get("filename") or "",
-                item.get("content_type") or "application/octet-stream",
-                int(item.get("size") or 0),
-                item.get("content_id") or "",
-                1 if item.get("is_inline") else 0,
+                account_id,
+                folder_id,
+                str(uid or ""),
+                parsed.get("message_id") or "",
+                parsed.get("subject") or "",
+                from_name,
+                from_addr,
+                json.dumps(parsed.get("to_list") or [], ensure_ascii=False),
+                json.dumps(parsed.get("cc_list") or [], ensure_ascii=False),
+                json.dumps(bcc_list, ensure_ascii=False),
+                parsed.get("reply_to") or "",
+                date_ts,
+                size,
+                1 if attachments else 0,
+                1 if is_read else 0,
+                1 if is_starred else 0,
+                1 if is_draft else 0,
+                remote_flags or "",
+                preview,
+                body_text,
+                rel,
+                now_ts(),
             ),
         )
+        for item in attachments:
+            ctx.db.insert(
+                """
+                INSERT INTO attachments(message_id, part_index, filename, content_type, size, content_id, is_inline)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                (
+                    message_id,
+                    int(item.get("part_index") or 0),
+                    item.get("filename") or "",
+                    item.get("content_type") or "application/octet-stream",
+                    int(item.get("size") or 0),
+                    item.get("content_id") or "",
+                    1 if item.get("is_inline") else 0,
+                ),
+            )
+        if uid and not is_draft and folder_key:
+            record_synced_uid(ctx, account_id, folder_key, uid, uid_validity)
     return message_id, True
 
 
 def dedup_messages_by_message_id(ctx):
-    """合并历史遗留的重复邮件：同一账号、同一文件夹、同一 Message-ID 只保留一条。
-
-    早期版本发信时会把副本归档到本地「已发送」（没有服务器 uid），而邮件服务商
-    也会在服务器「已发送」保留一份，IMAP 同步把这封邮件收回来时就多出一条记录。
-    这里做一次性清理，避免老用户升级后仍然看到重复。
-
-    保留规则：优先保留本地那份（uid 为空，正文忠实于实际发出的内容），并把服务器
-    uid 补到它上面，其余记录连同附件与 .eml 原文一并删除。返回清理掉的条数。
-    """
+    """合并历史遗留的重复邮件：同一账号、同一文件夹、同一 Message-ID 只保留一条。"""
     groups = ctx.db.query(
         """
         SELECT account_id, folder_id, message_id
@@ -534,68 +741,76 @@ def dedup_messages_by_message_id(ctx):
             continue
         keep = rows[0]
         donor_uid = next((row["uid"] for row in rows[1:] if row["uid"]), "")
-        # 先删重复记录再补 uid：messages 上有 (account_id, folder_id, uid) 唯一索引，
-        # 顺序颠倒会与尚未删除的那条冲突。
+        with ctx.db.transaction():
+            for row in rows[1:]:
+                ctx.db.execute("DELETE FROM attachments WHERE message_id = ?", (row["id"],))
+                ctx.db.execute("DELETE FROM messages WHERE id = ?", (row["id"],))
+                removed += 1
+            if donor_uid and not keep["uid"]:
+                ctx.db.update("UPDATE messages SET uid = ? WHERE id = ?", (donor_uid, keep["id"]))
         for row in rows[1:]:
-            ctx.db.execute("DELETE FROM attachments WHERE message_id = ?", (row["id"],))
-            ctx.db.execute("DELETE FROM messages WHERE id = ?", (row["id"],))
             if row["eml_path"] and row["eml_path"] != keep["eml_path"]:
                 ctx.blobs.remove(row["eml_path"])
-            removed += 1
-        if donor_uid and not keep["uid"]:
-            ctx.db.update("UPDATE messages SET uid = ? WHERE id = ?", (donor_uid, keep["id"]))
     return removed
 
 
 def refresh_message_index(ctx, message_id, parsed, folder_kind, folder_id, raw=None):
+    import mailparser
+
     message_id = int(message_id)
     row = get_message(ctx, message_id)
     if row is None:
         return
+    date_ts = int(parsed.get("date_ts") or 0) or now_ts()
     rel = row["eml_path"]
     if raw is not None and not rel:
-        rel = ctx.blobs.save_eml(row["account_id"], folder_kind, folder_id, str(message_id), raw)
-    ctx.db.update(
-        """
-        UPDATE messages SET subject = ?, from_name = ?, from_addr = ?, to_addrs = ?, cc_addrs = ?,
-            bcc_addrs = ?, reply_to = ?, date_ts = ?, size = ?, has_attach = ?, body_preview = ?,
-            message_id = ?, eml_path = ?
-        WHERE id = ?
-        """,
-        (
-            parsed.get("subject") or "",
-            (parsed.get("from_list") or [{}])[0].get("name", "") if parsed.get("from_list") else "",
-            (parsed.get("from_list") or [{}])[0].get("addr", "") if parsed.get("from_list") else "",
-            json.dumps(parsed.get("to_list") or [], ensure_ascii=False),
-            json.dumps(parsed.get("cc_list") or [], ensure_ascii=False),
-            json.dumps(parsed.get("bcc_list") or [], ensure_ascii=False),
-            parsed.get("reply_to") or "",
-            int(parsed.get("date_ts") or 0) or now_ts(),
-            len(raw) if raw else row["size"],
-            1 if parsed.get("attachments") else 0,
-            parsed.get("preview") or "",
-            parsed.get("message_id") or "",
-            rel,
-            message_id,
-        ),
-    )
-    ctx.db.execute("DELETE FROM attachments WHERE message_id = ?", (message_id,))
-    for item in parsed.get("attachments") or []:
-        ctx.db.insert(
+        rel = ctx.blobs.save_eml(row["account_id"], folder_kind, folder_id, str(message_id), raw, stamp=date_ts)
+    source_text = parsed.get("text") or mailparser.strip_html(parsed.get("html") or "")
+    preview = parsed.get("preview") if parsed.get("preview") is not None else mailparser.make_preview(source_text)
+    body_text = (source_text or "")[:65536]
+    with ctx.db.transaction():
+        ctx.db.update(
             """
-            INSERT INTO attachments(message_id, part_index, filename, content_type, size, content_id, is_inline)
-            VALUES(?,?,?,?,?,?,?)
+            UPDATE messages SET subject = ?, from_name = ?, from_addr = ?, to_addrs = ?, cc_addrs = ?,
+                bcc_addrs = ?, reply_to = ?, date_ts = ?, size = ?, has_attach = ?, body_preview = ?,
+                body_text = ?, message_id = ?, eml_path = ?
+            WHERE id = ?
             """,
             (
+                parsed.get("subject") or "",
+                (parsed.get("from_list") or [{}])[0].get("name", "") if parsed.get("from_list") else "",
+                (parsed.get("from_list") or [{}])[0].get("addr", "") if parsed.get("from_list") else "",
+                json.dumps(parsed.get("to_list") or [], ensure_ascii=False),
+                json.dumps(parsed.get("cc_list") or [], ensure_ascii=False),
+                json.dumps(parsed.get("bcc_list") or [], ensure_ascii=False),
+                parsed.get("reply_to") or "",
+                date_ts,
+                len(raw) if raw else row["size"],
+                1 if parsed.get("attachments") else 0,
+                preview,
+                body_text,
+                parsed.get("message_id") or "",
+                rel,
                 message_id,
-                int(item.get("part_index") or 0),
-                item.get("filename") or "",
-                item.get("content_type") or "application/octet-stream",
-                int(item.get("size") or 0),
-                item.get("content_id") or "",
-                1 if item.get("is_inline") else 0,
             ),
         )
+        ctx.db.execute("DELETE FROM attachments WHERE message_id = ?", (message_id,))
+        for item in parsed.get("attachments") or []:
+            ctx.db.insert(
+                """
+                INSERT INTO attachments(message_id, part_index, filename, content_type, size, content_id, is_inline)
+                VALUES(?,?,?,?,?,?,?)
+                """,
+                (
+                    message_id,
+                    int(item.get("part_index") or 0),
+                    item.get("filename") or "",
+                    item.get("content_type") or "application/octet-stream",
+                    int(item.get("size") or 0),
+                    item.get("content_id") or "",
+                    1 if item.get("is_inline") else 0,
+                ),
+            )
 
 
 def list_attachments(ctx, message_id):
@@ -633,9 +848,13 @@ def list_messages(ctx, folder_id=None, account_id=None, kind=None, query=None, f
     if query:
         like = "%" + query.strip() + "%"
         where.append(
-            "(m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? OR m.body_preview LIKE ? OR m.to_addrs LIKE ?)"
+            "("
+            "m.subject LIKE ? OR m.from_name LIKE ? OR m.from_addr LIKE ? "
+            "OR m.to_addrs LIKE ? OR m.cc_addrs LIKE ? OR m.body_preview LIKE ? OR m.body_text LIKE ? "
+            "OR EXISTS (SELECT 1 FROM attachments att WHERE att.message_id = m.id AND att.filename LIKE ?)"
+            ")"
         )
-        args.extend([like] * 5)
+        args.extend([like] * 8)
     if filter_by == "unread":
         where.append("m.is_read = 0")
     elif filter_by == "read":
@@ -693,20 +912,52 @@ def mark_starred(ctx, message_id, is_starred=True):
 
 
 def move_message(ctx, message_id, folder_id):
-    ctx.db.update("UPDATE messages SET folder_id = ? WHERE id = ?", (int(folder_id), int(message_id)))
-    return True
-
-
-def delete_message(ctx, message_id):
     row = get_message(ctx, message_id)
     if row is None:
         return False
+    target = get_folder(ctx, folder_id)
+    if target is None:
+        raise ValueError("目标文件夹不存在")
+    if int(target["account_id"]) != int(row["account_id"]):
+        raise ValueError("不支持跨账号移动邮件")
+    if int(row["folder_id"]) == int(target["id"]):
+        return True
+    with ctx.db.transaction():
+        # 记录原远端文件夹的已收取墓碑，并清空迁入新文件夹后的旧服务器 UID，
+        # 既防止原文件夹下次同步重收，又避免与目标文件夹自身的 IMAP UID 唯一索引冲突。
+        record_message_tombstone(ctx, row)
+        ctx.db.update("UPDATE messages SET folder_id = ?, uid = '' WHERE id = ?", (int(target["id"]), int(message_id)))
+    return True
+
+
+def delete_message(ctx, message_id, purge=False):
+    """删除邮件：非「已删除」文件夹默认先移入「已删除」回收站；已在「已删除」或 purge=True 时物理删除。"""
+    row = get_message(ctx, message_id)
+    if row is None:
+        return False
+    folder = get_folder(ctx, row["folder_id"])
+    if not purge and folder is not None and folder.get("kind") != "trash":
+        trash = find_folder(ctx, row["account_id"], kind="trash")
+        if trash is None:
+            ensure_account_folders(ctx, row["account_id"])
+            trash = find_folder(ctx, row["account_id"], kind="trash")
+        if trash is not None and int(trash["id"]) != int(row["folder_id"]):
+            return move_message(ctx, message_id, trash["id"])
+
     try:
         ctx.blobs.remove(row["eml_path"])
     except Exception:
         pass
-    ctx.db.execute("DELETE FROM attachments WHERE message_id = ?", (int(message_id),))
-    ctx.db.execute("DELETE FROM messages WHERE id = ?", (int(message_id),))
+    cleanup_msg_fn = getattr(ctx, "cleanup_message_exports", None)
+    if callable(cleanup_msg_fn):
+        try:
+            cleanup_msg_fn(int(message_id))
+        except Exception:
+            pass
+    with ctx.db.transaction():
+        record_message_tombstone(ctx, row)
+        ctx.db.execute("DELETE FROM attachments WHERE message_id = ?", (int(message_id),))
+        ctx.db.execute("DELETE FROM messages WHERE id = ?", (int(message_id),))
     return True
 
 
@@ -724,13 +975,17 @@ def batch_update(ctx, ids, action, folder_id=None):
     if action == "unstar":
         return ctx.db.update("UPDATE messages SET is_starred = 0 WHERE id IN (%s)" % marks, ids)
     if action == "move" and folder_id:
-        return ctx.db.update(
-            "UPDATE messages SET folder_id = ? WHERE id IN (%s)" % marks, [int(folder_id)] + ids
-        )
+        count = 0
+        with ctx.db.transaction():
+            for message_id in ids:
+                if move_message(ctx, message_id, folder_id):
+                    count += 1
+        return count
     if action in ("delete", "purge"):
+        is_purge = action == "purge"
         count = 0
         for message_id in ids:
-            if delete_message(ctx, message_id):
+            if delete_message(ctx, message_id, purge=is_purge):
                 count += 1
         return count
     raise ValueError("不支持的批量操作：%s" % action)
@@ -750,7 +1005,16 @@ def unread_summary(ctx):
         if row["kind"] in ("inbox", "junk"):
             total += row["unread"]
             per_account[row["account_id"]] = per_account.get(row["account_id"], 0) + row["unread"]
-    return {"total": total, "per_account": per_account}
+    latest_id = ctx.db.scalar(
+        """
+        SELECT MAX(m.id) FROM messages m
+        JOIN folders f ON f.id = m.folder_id
+        WHERE f.kind IN ('inbox', 'junk') AND m.is_draft = 0
+        """,
+        (),
+        0,
+    )
+    return {"total": total, "per_account": per_account, "latest_id": int(latest_id or 0)}
 
 
 # --------------------------------------------------------------------------- 通讯录
@@ -888,44 +1152,45 @@ def import_contacts(ctx, rows):
     added = 0
     updated = 0
     skipped = 0
-    for row in rows or []:
-        if not isinstance(row, dict):
-            skipped += 1
-            continue
-        payload = {}
-        for key in ("name", "email", "phone", "company", "title", "note"):
-            value = row.get(key)
-            value = value.strip() if isinstance(value, str) else (value or "")
-            if value:
-                payload[key] = value
-        groups = _normalize_groups(row.get("groups"))
-        if groups:
-            payload["groups"] = groups
-        if not payload.get("email") and not payload.get("name"):
-            skipped += 1
-            continue
-        email = (payload.get("email") or "").strip()
-        existing = find_contact_by_email(ctx, email) if email else None
-        if existing is None:
-            create_contact(ctx, payload)
-            added += 1
-            continue
-        patch = {}
-        for key, value in payload.items():
-            if key == "groups":
+    with ctx.db.transaction():
+        for row in rows or []:
+            if not isinstance(row, dict):
+                skipped += 1
                 continue
-            if not (existing.get(key) or ""):
-                patch[key] = value
-        if groups:
-            current = _normalize_groups(existing.get("groups"))
-            merged = current + [item for item in groups if item not in current]
-            if merged != current:
-                patch["groups"] = merged
-        if patch:
-            update_contact(ctx, existing["id"], patch)
-            updated += 1
-        else:
-            skipped += 1
+            payload = {}
+            for key in ("name", "email", "phone", "company", "title", "note"):
+                value = row.get(key)
+                value = value.strip() if isinstance(value, str) else (value or "")
+                if value:
+                    payload[key] = value
+            groups = _normalize_groups(row.get("groups"))
+            if groups:
+                payload["groups"] = groups
+            if not payload.get("email") and not payload.get("name"):
+                skipped += 1
+                continue
+            email = (payload.get("email") or "").strip()
+            existing = find_contact_by_email(ctx, email) if email else None
+            if existing is None:
+                create_contact(ctx, payload)
+                added += 1
+                continue
+            patch = {}
+            for key, value in payload.items():
+                if key == "groups":
+                    continue
+                if not (existing.get(key) or ""):
+                    patch[key] = value
+            if groups:
+                current = _normalize_groups(existing.get("groups"))
+                merged = current + [item for item in groups if item not in current]
+                if merged != current:
+                    patch["groups"] = merged
+            if patch:
+                update_contact(ctx, existing["id"], patch)
+                updated += 1
+            else:
+                skipped += 1
     return {"added": added, "updated": updated, "skipped": skipped, "total": len(rows or [])}
 
 
@@ -943,11 +1208,14 @@ def list_groups(ctx):
         if name not in known:
             row = ctx.db.query_one("SELECT * FROM contact_groups WHERE name = ?", (name,))
             if row is None:
-                ctx.db.insert(
+                new_id = ctx.db.insert(
                     "INSERT INTO contact_groups(name, sort, created_at) VALUES(?,?,?)",
                     (name, 100, now_ts()),
                 )
-                rows.append({"id": 0, "name": name, "sort": 100, "count": count})
+                rows.append({"id": new_id, "name": name, "sort": 100, "count": count})
+            else:
+                row["count"] = count
+                rows.append(row)
     return rows
 
 
@@ -968,12 +1236,16 @@ def rename_group(ctx, group_id, name):
     row = ctx.db.query_one("SELECT * FROM contact_groups WHERE id = ?", (int(group_id),))
     if row is None:
         return False
+    dup = ctx.db.query_one("SELECT id FROM contact_groups WHERE name = ? AND id <> ?", (name, int(group_id)))
+    if dup:
+        raise ValueError("已存在同名分组")
     old = row["name"]
-    ctx.db.update("UPDATE contact_groups SET name = ? WHERE id = ?", (name, int(group_id)))
-    for contact in ctx.db.query("SELECT id, groups FROM contacts WHERE (',' || groups || ',') LIKE ?", (",%s," % old,)):
-        groups = _normalize_groups(contact["groups"])
-        groups = [name if item == old else item for item in groups]
-        ctx.db.update("UPDATE contacts SET groups = ? WHERE id = ?", (",".join(groups), contact["id"]))
+    with ctx.db.transaction():
+        ctx.db.update("UPDATE contact_groups SET name = ? WHERE id = ?", (name, int(group_id)))
+        for contact in ctx.db.query("SELECT id, groups FROM contacts WHERE (',' || groups || ',') LIKE ?", (",%s," % old,)):
+            groups = _normalize_groups(contact["groups"])
+            groups = [name if item == old else item for item in groups]
+            ctx.db.update("UPDATE contacts SET groups = ? WHERE id = ?", (",".join(groups), contact["id"]))
     return True
 
 
@@ -982,10 +1254,11 @@ def delete_group(ctx, group_id):
     if row is None:
         return False
     old = row["name"]
-    for contact in ctx.db.query("SELECT id, groups FROM contacts WHERE (',' || groups || ',') LIKE ?", (",%s," % old,)):
-        groups = [item for item in _normalize_groups(contact["groups"]) if item != old]
-        ctx.db.update("UPDATE contacts SET groups = ? WHERE id = ?", (",".join(groups), contact["id"]))
-    ctx.db.execute("DELETE FROM contact_groups WHERE id = ?", (int(group_id),))
+    with ctx.db.transaction():
+        for contact in ctx.db.query("SELECT id, groups FROM contacts WHERE (',' || groups || ',') LIKE ?", (",%s," % old,)):
+            groups = [item for item in _normalize_groups(contact["groups"]) if item != old]
+            ctx.db.update("UPDATE contacts SET groups = ? WHERE id = ?", (",".join(groups), contact["id"]))
+        ctx.db.execute("DELETE FROM contact_groups WHERE id = ?", (int(group_id),))
     return True
 
 
@@ -1016,15 +1289,16 @@ def harvest_contacts_from_mail(ctx, account_id=None):
                 seen[addr] = name.strip()
     added = 0
     skipped = 0
-    for addr, name in seen.items():
-        if find_contact_by_email(ctx, addr):
-            skipped += 1
-            continue
-        create_contact(
-            ctx,
-            {"name": name or addr.split("@")[0], "email": addr, "source": "mail"},
-        )
-        added += 1
+    with ctx.db.transaction():
+        for addr, name in seen.items():
+            if find_contact_by_email(ctx, addr):
+                skipped += 1
+                continue
+            create_contact(
+                ctx,
+                {"name": name or addr.split("@")[0], "email": addr, "source": "mail"},
+            )
+            added += 1
     return {"added": added, "skipped": skipped, "scanned": len(seen)}
 
 

@@ -12,8 +12,14 @@ PORT="${wizard_port:-7300}"
 # /vol?/@appcenter/cmd —— 那里并没有 main，于是判断失败、整段收尾被静默跳过，
 # 表现就是“安装成功但没在运行，要手动启用”。因此按脚本自身位置来定位。
 SELF_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+chmod +x "$SELF_DIR"/* 2>/dev/null || true
+chmod 755 "${TRIM_APPDEST:-/var/apps/fnmail/target}" 2>/dev/null || true
+
 MAIN=""
 for cand in "$SELF_DIR/main" "/var/apps/fnmail/cmd/main"; do
+    if [ -f "$cand" ]; then
+        chmod +x "$cand" 2>/dev/null || true
+    fi
     if [ -x "$cand" ]; then
         MAIN="$cand"
         break
@@ -23,7 +29,7 @@ done
 case "$PORT" in
     ''|*[!0-9]*) PORT=7300 ;;
 esac
-if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+if [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
     PORT=7300
 fi
 
@@ -35,10 +41,7 @@ PORT=$PORT
 HOST=0.0.0.0
 EOF
 
-chmod 600 "$PKGETC/runtime.conf" 2>/dev/null
-
-chmod +x "$SELF_DIR"/* 2>/dev/null
-chmod 755 "${TRIM_APPDEST:-/var/apps/fnmail/target}" 2>/dev/null
+chmod 600 "$PKGETC/runtime.conf" 2>/dev/null || true
 
 # 记录本次安装时间，供 cmd/main 判断端口上的进程是不是上一版遗留的旧实例；
 # 同时重置自愈次数，让安装后的补启动兜底从头计数。
