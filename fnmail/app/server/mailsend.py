@@ -14,6 +14,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate, make_msgid
 
+import google_office
 import mailfetch
 import mailparser
 import repo
@@ -119,6 +120,17 @@ def _collect_attachments(ctx, payload):
                 name = _clean_hdr(part["filename"]) or name
             if not item.get("content_type") and part.get("content_type"):
                 ctype = _clean_hdr(part["content_type"]) or ctype
+        elif item.get("staged_id") and item.get("data") is None and item.get("content") is None:
+            if ctx is None:
+                raise SendError(u"无法读取暂存的编辑附件")
+            try:
+                raw, staged_meta = google_office.resolve_staged_attachment(ctx, item.get("staged_id"))
+            except google_office.GoogleOfficeError as exc:
+                raise SendError(exc.message)
+            if not item.get("filename") and staged_meta.get("filename"):
+                name = _clean_hdr(staged_meta["filename"]) or name
+            if not item.get("content_type") and staged_meta.get("content_type"):
+                ctype = _clean_hdr(staged_meta["content_type"]) or ctype
         else:
             data = item.get("data")
             if data is None:

@@ -43,6 +43,22 @@
 
   function canPreview(name) { return !!kindOf(name); }
 
+  var GOOGLE_EXT_SET = (function () {
+    var map = {};
+    [
+      'docx', 'doc', 'docm', 'dot', 'dotx', 'dotm', 'odt', 'rtf', 'txt', 'md', 'markdown', 'html', 'htm', 'pdf',
+      'xlsx', 'xls', 'xlsm', 'xltx', 'xlt', 'xltm', 'ods', 'fods', 'csv', 'tsv',
+      'pptx', 'ppt', 'pptm', 'potx', 'pot', 'potm', 'ppsx', 'pps', 'ppsm', 'odp'
+    ].forEach(function (ext) { map[ext] = true; });
+    return map;
+  })();
+
+  function canGoogleOffice(name) {
+    var text = String(name || '');
+    var dot = text.lastIndexOf('.');
+    return dot < 0 ? false : !!GOOGLE_EXT_SET[text.slice(dot + 1).toLowerCase()];
+  }
+
   function escHtml(val) {
     return String(val === null || val === undefined ? '' : val)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -133,6 +149,11 @@
       viewer = null;
     }
 
+    var canGoogle = !!(info && info.messageId && info.partIndex !== undefined && canGoogleOffice(name));
+    var googleBtnHtml = canGoogle
+      ? '  <button class="btn small primary" data-act="google-office-edit">☁️ Google 在线编辑</button>'
+      : '';
+
     var panel = null;
     if (window.FnmailTabs) {
       var opened = window.FnmailTabs.open({
@@ -144,6 +165,7 @@
           '<div class="work-page-head">' +
           '  <h3 title="' + escHtml(name) + '">' + escHtml('预览：' + name) + '</h3>' +
           '  <div class="spacer"></div>' +
+          googleBtnHtml +
           '  <a class="btn small" href="' + escHtml(info.downloadUrl) + '">下载附件</a>' +
           '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
           '</div>' +
@@ -156,10 +178,30 @@
         modalHeader('预览：' + name) +
         '<div class="preview-stage"></div>' +
         '<div class="modal-foot"><div class="spacer"></div>' +
+        (canGoogle ? '<button class="btn primary" data-act="google-office-edit">☁️ Google 在线编辑</button>' : '') +
         '<a class="btn ghost" href="' + escHtml(info.downloadUrl) + '">下载</a>' +
         '<button class="btn ghost" data-act="close-modal">关闭</button></div>',
         { wide: true, cls: 'preview', onClose: cleanupViewer }
       );
+    }
+
+    if (canGoogle && panel) {
+      var gBtn = panel.querySelector('[data-act="google-office-edit"]');
+      if (gBtn) {
+        gBtn.addEventListener('click', function () {
+          if (window.FnmailGoogleOffice && typeof window.FnmailGoogleOffice.open === 'function') {
+            window.FnmailGoogleOffice.open({
+              messageId: info.messageId,
+              partIndex: info.partIndex,
+              accountId: info.accountId,
+              name: name,
+              msg: info.msg || null
+            });
+          } else if (typeof toast === 'function') {
+            toast('Google 在线 Office 模块尚未就绪，请刷新页面重试', 'err');
+          }
+        });
+      }
     }
 
     var stage = panel.querySelector('.preview-stage');
@@ -198,6 +240,7 @@
 
   window.FnmailPreview = {
     canPreview: canPreview,
+    canGoogleOffice: canGoogleOffice,
     kindOf: kindOf,
     open: openPreview
   };

@@ -172,6 +172,47 @@ def verify_media_ticket(key, ticket, password_version, message_id, now=None):
     return payload
 
 
+ACTION_TICKET_TTL = 3600
+
+
+def issue_action_ticket(key, password_version, purpose, target="", ttl=ACTION_TICKET_TTL, now=None):
+    """签发带用途与目标绑定的短效签名票据（如 OAuth state 或原生文件下载链接鉴权）。"""
+    now = int(now if now is not None else time.time())
+    payload = {
+        "pv": int(password_version),
+        "s": str(purpose),
+        "t": str(target),
+        "exp": now + int(ttl),
+        "n": secrets.token_hex(6),
+    }
+    body = b64e(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(key, b"fnmail-action:" + body.encode("ascii"), hashlib.sha256).digest()[:16]
+    return body + "." + b64e(sig)
+
+
+def verify_action_ticket(key, ticket, password_version, purpose, target=None, now=None):
+    if not ticket or "." not in ticket:
+        return None
+    body, _, sig = ticket.partition(".")
+    expect = hmac.new(key, b"fnmail-action:" + body.encode("ascii"), hashlib.sha256).digest()[:16]
+    try:
+        if not hmac.compare_digest(b64d(sig), expect):
+            return None
+        payload = json.loads(b64d(body).decode("utf-8"))
+    except Exception:
+        return None
+    now = int(now if now is not None else time.time())
+    if payload.get("s") != str(purpose):
+        return None
+    if int(payload.get("exp", 0)) < now:
+        return None
+    if int(payload.get("pv", -1)) != int(password_version):
+        return None
+    if target is not None and str(payload.get("t", "")) != str(target):
+        return None
+    return payload
+
+
 class LoginRateLimiter(object):
     """滑动窗口防暴力破解限流器：按客户端 IP 统计口令验证失败次数。"""
 

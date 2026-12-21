@@ -143,6 +143,23 @@ CREATE TABLE IF NOT EXISTS logs (
     message TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
+
+CREATE TABLE IF NOT EXISTS google_sessions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id     INTEGER NOT NULL DEFAULT 0,
+    part_index     INTEGER NOT NULL DEFAULT 0,
+    account_id     INTEGER NOT NULL DEFAULT 0,
+    orig_filename  TEXT    NOT NULL DEFAULT '',
+    source_mime    TEXT    NOT NULL DEFAULT '',
+    google_kind    TEXT    NOT NULL DEFAULT '',
+    google_mime    TEXT    NOT NULL DEFAULT '',
+    google_file_id TEXT    NOT NULL DEFAULT '',
+    edit_url       TEXT    NOT NULL DEFAULT '',
+    preview_url    TEXT    NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL DEFAULT 0,
+    updated_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_google_sess_part ON google_sessions(message_id, part_index, updated_at DESC);
 """
 
 MIGRATIONS = (

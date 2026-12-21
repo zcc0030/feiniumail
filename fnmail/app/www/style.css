@@ -1065,3 +1065,247 @@ table.simple .nowrap { white-space: nowrap; }
 /* 预览引擎没能加载（或挂载失败）时才会出现，正常预览由 viewer 自己渲染加载与错误提示。 */
 .preview-status { padding: 40px 20px; font-size: 13px; color: var(--text-3); text-align: center; }
 .preview-status.err { color: var(--danger); }
+
+/* ---------------------------------------------------------------- Google 在线 Office 套件 */
+
+.google-office-tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+.google-deck {
+  flex: none;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.google-deck-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.google-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.google-meta {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.google-view-switch {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.google-view-switch button {
+  border: 0;
+  background: #fff;
+  color: var(--text-2);
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.google-view-switch button + button { border-left: 1px solid var(--line); }
+.google-view-switch button.is-active {
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  font-weight: 600;
+}
+.google-export-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #f8fafc;
+}
+.google-export-bar label {
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.google-export-bar select,
+.google-export-bar input[type="text"] {
+  width: auto;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.google-export-bar select { min-width: 155px; }
+.google-export-bar input[type="text"] { min-width: 180px; max-width: 280px; flex: 1 1 180px; }
+.google-export-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.google-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  padding: 16px;
+}
+.google-stage.is-frame { padding: 0; overflow: hidden; }
+.google-launch-card {
+  max-width: 700px;
+  width: 100%;
+  margin: 18px auto;
+  padding: 24px 28px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, .05);
+}
+.google-launch-card h4 {
+  margin: 0 0 10px;
+  font-size: 17px;
+  color: var(--text);
+}
+.google-launch-card p {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.65;
+}
+.google-launch-steps {
+  margin: 0 0 18px;
+  padding-left: 18px;
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.8;
+}
+.google-launch-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+.google-office-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #fff;
+}
+.google-frame-tip {
+  flex: none;
+  padding: 6px 12px;
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+  color: #92400e;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.google-saved-banner {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid #bbf7d0;
+  border-radius: var(--radius);
+  background: #f0fdf4;
+  color: #166534;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.oauth-tabs {
+  display: flex;
+  gap: 6px;
+  margin: 12px 0 10px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 6px;
+}
+.oauth-tabs button {
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.oauth-tabs button.is-active {
+  background: var(--brand-soft);
+  border-color: #bfdbfe;
+  color: var(--brand-dark);
+  font-weight: 600;
+}
+.oauth-code-box {
+  margin-top: 10px;
+  padding: 14px;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+  background: #eff6ff;
+  text-align: center;
+}
+.oauth-user-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: 3px;
+  color: #1d4ed8;
+  margin: 6px 0 10px;
+  user-select: all;
+}
+.oauth-guide {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.65;
+}
+.oauth-guide summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+.oauth-guide ol {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+.google-status-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.btn.danger {
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+.btn.danger:hover {
+  background: #fef2f2;
+}
+

@@ -9,7 +9,9 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 from email.mime.application import MIMEApplication
 from email.mime.image import MIMEImage
 from email.mime.message import MIMEMessage
@@ -951,11 +953,442 @@ vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
   if (destroyedCount !== 1) {
     throw new Error('Expected viewer.destroy() once on tab close, got ' + destroyedCount);
   }
+  if (!win.FnmailPreview.canGoogleOffice('季度报表.xlsx') ||
+      !win.FnmailPreview.canGoogleOffice('合同.pdf') ||
+      win.FnmailPreview.canGoogleOffice('photo.png')) {
+    throw new Error('canGoogleOffice extension detection failed');
+  }
+  if (typeof win.FnmailGoogleOffice !== 'object' || typeof win.FnmailGoogleOffice.open !== 'function') {
+    throw new Error('FnmailGoogleOffice API missing');
+  }
   console.log('MULTITAB_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
 """ % (json.dumps(preview_js), json.dumps(app_js))
         out = subprocess.check_output(["node", "-e", script], text=True).strip()
         self.assertEqual(out, "MULTITAB_OK")
+
+
+class TestGoogleOfficeIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fnmail_google_")
+        self.ctx = make_test_context(self.tmp)
+        self.ctx.set_password("testpass123")
+        self.ctx.sync_manager = mock.Mock()
+        self.ctx.sync_manager.state.return_value = {}
+
+        class BoundHandler(server_main.Handler):
+            pass
+
+        BoundHandler.ctx = self.ctx
+        self.server = server_main.ThreadingHTTPServer(("127.0.0.1", 0), BoundHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.token = self.ctx.issue_token()
+
+        # 构造带 .docx 与 .xlsx 附件的测试邮件
+        self.acc_id = repo.create_account(
+            self.ctx,
+            {
+                "name": "测试账号",
+                "email": "me@example.com",
+                "protocol": "imap",
+                "in_host": "imap.example.com",
+                "out_host": "smtp.example.com",
+                "in_password": "pw",
+            },
+        )
+        from email.mime.base import MIMEBase
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        from email import encoders
+
+        msg = MIMEMultipart("mixed")
+        msg["From"] = "Alice <alice@example.com>"
+        msg["To"] = "me@example.com"
+        msg["Subject"] = "季度报告附件"
+        msg["Message-ID"] = "<google-test-1@example.com>"
+        msg.attach(MIMEText("请查收附件并修订。", "plain", "utf-8"))
+
+        doc_part = MIMEBase("application", "vnd.openxmlformats-officedocument.wordprocessingml.document")
+        doc_part.set_payload(b"ORIG_DOCX_BYTES")
+        encoders.encode_base64(doc_part)
+        doc_part.add_header("Content-Disposition", "attachment", filename="report.docx")
+        msg.attach(doc_part)
+
+        xls_part = MIMEBase("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        xls_part.set_payload(b"ORIG_XLSX_BYTES")
+        encoders.encode_base64(xls_part)
+        xls_part.add_header("Content-Disposition", "attachment", filename="budget.xlsx")
+        msg.attach(xls_part)
+
+        inbox = repo.find_folder(self.ctx, self.acc_id, kind="inbox")
+        raw_msg = msg.as_bytes()
+        parsed_msg = mailparser.parse_message(raw_msg)
+        self.msg_id, _ = repo.store_message(self.ctx, self.acc_id, inbox["id"], "inbox", "g1", parsed_msg, raw_msg)
+        detail = server_main.message_detail(self.ctx, self.msg_id)
+        by_name = {a["filename"]: a["part_index"] for a in detail["attachments"]}
+        self.docx_idx = by_name["report.docx"]
+        self.xlsx_idx = by_name["budget.xlsx"]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.ctx.db.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _req(self, method, path, body=None, auth=True, headers=None, raw_resp=False):
+        import urllib.error
+        import urllib.request
+
+        req_headers = {"X-Requested-With": "FeiniuMail"}
+        if auth:
+            req_headers["Authorization"] = "Bearer " + self.token
+        data = None
+        if body is not None:
+            req_headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d%s" % (self.port, path), data=data, headers=req_headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                if raw_resp:
+                    return resp.status, hdrs, raw
+                return resp.status, hdrs, json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            hdrs = {k.lower(): v for k, v in exc.headers.items()}
+            if raw_resp:
+                return exc.code, hdrs, raw
+            return exc.code, hdrs, json.loads(raw.decode("utf-8")) if raw else {}
+
+    def test_config_encryption_and_dual_oauth_flows_and_refresh(self):
+        import google_office
+
+        # 1. 通过 client_json 保存配置，确认密文落库且不回传明文
+        client_json = json.dumps({
+            "installed": {
+                "client_id": "12345.apps.googleusercontent.com",
+                "client_secret": "TOP_SECRET_VALUE",
+            }
+        })
+        st, _, data = self._req(
+            "POST",
+            "/api/google/config",
+            body={"client_json": client_json, "proxy_url": "http://192.168.1.9:7890"},
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(data["google"]["configured"])
+        self.assertTrue(data["google"]["has_client_secret"])
+        self.assertNotIn("TOP_SECRET_VALUE", json.dumps(data))
+
+        raw_meta = self.ctx.db.meta_get(google_office.CONFIG_META_KEY)
+        self.assertNotIn("TOP_SECRET_VALUE", raw_meta)
+        self.assertIn("v1$", raw_meta)
+
+        st_boot, _, boot = self._req("GET", "/api/bootstrap")
+        self.assertEqual(st_boot, 200)
+        self.assertIn("google", boot)
+        self.assertNotIn("TOP_SECRET_VALUE", json.dumps(boot))
+
+        # 非法代理协议被拒
+        st_bad_proxy, _, _ = self._req("POST", "/api/google/config", body={"proxy_url": "ftp://bad:21"})
+        self.assertEqual(st_bad_proxy, 400)
+
+        # 2. Device Flow: pending -> authorized
+        poll_calls = {"n": 0}
+
+        def fake_http(ctx, method, url, headers=None, data=None, timeout=45):
+            if url == google_office.OAUTH_DEVICE_CODE_URL:
+                return 200, {}, json.dumps({
+                    "device_code": "dev-code-1",
+                    "user_code": "ABCD-EFGH",
+                    "verification_url": "https://www.google.com/device",
+                    "interval": 5,
+                    "expires_in": 1800,
+                }).encode("utf-8")
+            if url == google_office.OAUTH_TOKEN_URL:
+                body_str = (data or b"").decode("utf-8")
+                if "device_code" in body_str:
+                    poll_calls["n"] += 1
+                    if poll_calls["n"] == 1:
+                        return 400, {}, json.dumps({"error": "authorization_pending"}).encode("utf-8")
+                    return 200, {}, json.dumps({
+                        "access_token": "acc-device-1",
+                        "refresh_token": "ref-device-1",
+                        "expires_in": 3600,
+                    }).encode("utf-8")
+                if "grant_type=authorization_code" in body_str:
+                    return 200, {}, json.dumps({
+                        "access_token": "acc-web-1",
+                        "refresh_token": "ref-web-1",
+                        "expires_in": 3600,
+                    }).encode("utf-8")
+                if "grant_type=refresh_token" in body_str:
+                    self.assertIn("refresh_token=ref-web-1", body_str)
+                    return 200, {}, json.dumps({
+                        "access_token": "acc-refreshed-2",
+                        "expires_in": 3600,
+                    }).encode("utf-8")
+            if url == google_office.OAUTH_USERINFO_URL:
+                return 200, {}, json.dumps({"email": "user@gmail.com"}).encode("utf-8")
+            raise AssertionError("Unexpected mock URL: %s %s" % (method, url))
+
+        with mock.patch.object(google_office, "_http_request", side_effect=fake_http):
+            st_d, _, d_info = self._req("POST", "/api/google/oauth/device/start", body={})
+            self.assertEqual(st_d, 200)
+            self.assertEqual(d_info["user_code"], "ABCD-EFGH")
+
+            st_p1, _, p1 = self._req("POST", "/api/google/oauth/device/poll", body={"device_code": "dev-code-1"})
+            self.assertEqual(st_p1, 200)
+            self.assertEqual(p1["status"], "pending")
+
+            st_p2, _, p2 = self._req("POST", "/api/google/oauth/device/poll", body={"device_code": "dev-code-1"})
+            self.assertEqual(st_p2, 200)
+            self.assertEqual(p2["status"], "authorized")
+            self.assertEqual(p2["google"]["user_email"], "user@gmail.com")
+
+            # 3. Web / Loopback Auth Code Flow + state CSRF 校验 + 自动回调 HTML
+            st_w, _, w_info = self._req(
+                "POST", "/api/google/oauth/web/start", body={"redirect_uri": "http://127.0.0.1"}
+            )
+            self.assertEqual(st_w, 200)
+            state_val = w_info["state"]
+
+            # 伪造 state 必须被拒绝
+            st_bad_state, _, _ = self._req(
+                "POST",
+                "/api/google/oauth/web/exchange",
+                body={"code_or_url": "http://127.0.0.1/?state=bad.sig&code=abc", "verify_state": True},
+            )
+            self.assertEqual(st_bad_state, 400)
+
+            # 粘贴完整回调 URL 兑换成功
+            pasted = "http://127.0.0.1/?state=%s&code=good-auth-code" % urllib.parse.quote(state_val, safe="")
+            st_ex, _, ex_res = self._req(
+                "POST",
+                "/api/google/oauth/web/exchange",
+                body={"code_or_url": pasted, "verify_state": True},
+            )
+            self.assertEqual(st_ex, 200)
+            self.assertTrue(ex_res["google"]["authorized"])
+
+            # /api/google/oauth/callback 返回含 postMessage 的 HTML
+            cb_uri = "http://127.0.0.1:%d/api/google/oauth/callback" % self.port
+            _, _, w_cb = self._req("POST", "/api/google/oauth/web/start", body={"redirect_uri": cb_uri})
+            st_cb, cb_hdrs, cb_body = self._req(
+                "GET",
+                "/api/google/oauth/callback?state=%s&code=cb-code" % urllib.parse.quote(w_cb["state"], safe=""),
+                auth=False,
+                raw_resp=True,
+            )
+            self.assertEqual(st_cb, 200)
+            self.assertIn("text/html", cb_hdrs.get("content-type", ""))
+            self.assertIn("fnmail-google-auth", cb_body.decode("utf-8"))
+
+            # 4. Access Token 过期自动通过 refresh_token 续期
+            tok_meta = json.loads(self.ctx.db.meta_get(google_office.TOKEN_META_KEY))
+            tok_meta["expires_at"] = int(time.time()) - 10
+            self.ctx.db.meta_set(google_office.TOKEN_META_KEY, json.dumps(tok_meta))
+            new_tok = google_office.get_valid_access_token(self.ctx)
+            self.assertEqual(new_tok, "acc-refreshed-2")
+
+    def test_upload_reuse_export_fallback_stage_mail_save_nas_and_delete(self):
+        import google_office
+        import mailsend
+
+        google_office.save_config(self.ctx, {"client_id": "cid-1", "client_secret": "csec-1"})
+        google_office._save_token_record(
+            self.ctx,
+            access_token="valid-access-tok",
+            refresh_token="valid-refresh-tok",
+            expires_at=int(time.time()) + 3600,
+            user_email="owner@gmail.com",
+        )
+
+        uploads = []
+        deleted_ids = []
+        export_mode = {"large": False, "content": b"EDITED_DOCX_V2"}
+        remote_files = {}
+
+        def fake_drive(ctx, method, url, headers=None, data=None, timeout=45):
+            if method == "GET" and url.startswith(google_office.DRIVE_FILES_URL + "?"):
+                return 200, {}, json.dumps({"files": [{"id": "folder-1", "name": "FeiniuMail 在线编辑"}]}).encode("utf-8")
+            if method == "POST" and url.startswith(google_office.DRIVE_UPLOAD_URL):
+                fid = "gfile-%d" % (len(uploads) + 1)
+                uploads.append({"url": url, "headers": headers or {}, "data": data or b"", "fid": fid})
+                remote_files[fid] = {
+                    "id": fid,
+                    "name": "report",
+                    "mimeType": "application/vnd.google-apps.document",
+                    "trashed": False,
+                    "modifiedTime": "2026-12-21T15:00:00Z",
+                }
+                return 200, {}, json.dumps(remote_files[fid]).encode("utf-8")
+            if method == "GET" and "/export?" in url:
+                if export_mode["large"]:
+                    return 403, {}, json.dumps({
+                        "error": {
+                            "message": "This file is too large to be exported.",
+                            "errors": [{"reason": "exportSizeLimitExceeded"}],
+                        }
+                    }).encode("utf-8")
+                return 200, {}, export_mode["content"]
+            if method == "GET" and "fields=exportLinks" in url:
+                docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                return 200, {}, json.dumps({
+                    "exportLinks": {docx_mime: "https://docs.google.com/export-large-direct/gfile-1"}
+                }).encode("utf-8")
+            if method == "GET" and url.startswith("https://docs.google.com/export-large-direct/"):
+                self.assertEqual((headers or {}).get("Authorization"), "Bearer valid-access-tok")
+                return 200, {}, b"LARGE_EXPORT_STREAM_BYTES"
+            if method == "GET" and url.startswith(google_office.DRIVE_FILES_URL + "/"):
+                fid = url.split(google_office.DRIVE_FILES_URL + "/", 1)[1].split("?", 1)[0]
+                if fid == "folder-1":
+                    return 200, {}, json.dumps({"id": "folder-1", "trashed": False}).encode("utf-8")
+                if fid in remote_files:
+                    return 200, {}, json.dumps(remote_files[fid]).encode("utf-8")
+                return 404, {}, b"{}"
+            if method == "DELETE" and url.startswith(google_office.DRIVE_FILES_URL + "/"):
+                fid = url.split(google_office.DRIVE_FILES_URL + "/", 1)[1].split("?", 1)[0]
+                deleted_ids.append(fid)
+                remote_files.pop(fid, None)
+                return 204, {}, b""
+            raise AssertionError("Unexpected Drive URL: %s %s" % (method, url))
+
+        with mock.patch.object(google_office, "_http_request", side_effect=fake_drive):
+            # 1. 首次上传并转换 .docx -> Google Docs
+            st1, _, s1 = self._req("POST", "/api/messages/%d/parts/%d/google-open" % (self.msg_id, self.docx_idx), body={})
+            self.assertEqual(st1, 200)
+            self.assertFalse(s1["reused"])
+            self.assertEqual(s1["session"]["google_kind"], "doc")
+            self.assertEqual(s1["session"]["google_file_id"], "gfile-1")
+            self.assertIn(b"application/vnd.google-apps.document", uploads[0]["data"])
+            self.assertIn(b"ORIG_DOCX_BYTES", uploads[0]["data"])
+            session_id = s1["session"]["id"]
+            dl_ticket = s1["download_ticket"]
+
+            # 2. 再次打开自动复用同一云端文件
+            st2, _, s2 = self._req("POST", "/api/messages/%d/parts/%d/google-open" % (self.msg_id, self.docx_idx), body={})
+            self.assertEqual(st2, 200)
+            self.assertTrue(s2["reused"])
+            self.assertEqual(len(uploads), 1)
+
+            # 3. force_new=True 重新上传创建新副本
+            st3, _, s3 = self._req(
+                "POST", "/api/messages/%d/parts/%d/google-open" % (self.msg_id, self.docx_idx), body={"force_new": True}
+            )
+            self.assertEqual(st3, 200)
+            self.assertFalse(s3["reused"])
+            self.assertEqual(len(uploads), 2)
+
+            # 4. 原生无 Bearer/Cookie 下载依赖 _gt 签名票据
+            st_no_auth, _, _ = self._req("GET", "/api/google/sessions/%d/download?format=docx" % session_id, auth=False)
+            self.assertEqual(st_no_auth, 401)
+            st_dl, dl_hdrs, dl_bytes = self._req(
+                "GET",
+                "/api/google/sessions/%d/download?format=docx&filename=revised.docx&_gt=%s"
+                % (session_id, urllib.parse.quote(dl_ticket, safe="")),
+                auth=False,
+                raw_resp=True,
+            )
+            self.assertEqual(st_dl, 200)
+            self.assertEqual(dl_bytes, b"EDITED_DOCX_V2")
+            self.assertIn("revised.docx", dl_hdrs.get("content-disposition", ""))
+
+            # 5. 大于 10MB exportSizeLimitExceeded 自动回退到 exportLinks
+            export_mode["large"] = True
+            st_lg, _, lg_bytes = self._req(
+                "GET",
+                "/api/google/sessions/%d/download?format=docx&_gt=%s"
+                % (session_id, urllib.parse.quote(dl_ticket, safe="")),
+                auth=False,
+                raw_resp=True,
+            )
+            self.assertEqual(st_lg, 200)
+            self.assertEqual(lg_bytes, b"LARGE_EXPORT_STREAM_BYTES")
+            export_mode["large"] = False
+
+            # 6. stage-mail -> mailsend.build_mime_message & save_draft（零 Base64 回传）
+            st_stg, _, staged = self._req(
+                "POST",
+                "/api/google/sessions/%d/stage-mail" % session_id,
+                body={"format": "docx", "filename": "最终版报告.docx"},
+            )
+            self.assertEqual(st_stg, 200)
+            self.assertRegex(staged["staged_id"], r"^[0-9a-f]{32}$")
+            self.assertEqual(staged["size"], len(b"EDITED_DOCX_V2"))
+
+            # 非法 staged_id 严禁路径穿越
+            with self.assertRaises(mailsend.SendError):
+                mailsend._collect_attachments(self.ctx, {"attachments": [{"staged_id": "../../etc/passwd"}]})
+
+            draft_res = mailsend.save_draft(
+                self.ctx,
+                self.acc_id,
+                {
+                    "to": ["alice@example.com"],
+                    "subject": "Re: 季度报告附件",
+                    "text": "已修改完毕，请查收附件。",
+                    "attachments": [staged],
+                },
+            )
+            draft_row = repo.get_message(self.ctx, draft_res["message_id"])
+            draft_eml = self.ctx.blobs.read(draft_row["eml_path"])
+            parsed_draft = mailparser.parse_message(draft_eml)
+            self.assertEqual(len(parsed_draft["attachments"]), 1)
+            part_payload = mailparser.part_payload_safe(draft_eml, parsed_draft["attachments"][0]["part_index"])
+            self.assertEqual(part_payload["data"], b"EDITED_DOCX_V2")
+
+            # 7. save-nas：默认保存、自动编号、覆盖写入、以及路径穿越/保留目录拦截
+            st_nas1, _, n1 = self._req(
+                "POST",
+                "/api/google/sessions/%d/save-nas" % session_id,
+                body={"format": "docx", "filename": "report.docx"},
+            )
+            self.assertEqual(st_nas1, 200)
+            self.assertEqual(n1["rel_path"], "编辑保存/report.docx")
+            with open(n1["path"], "rb") as fh:
+                self.assertEqual(fh.read(), b"EDITED_DOCX_V2")
+
+            export_mode["content"] = b"EDITED_DOCX_V3"
+            st_nas2, _, n2 = self._req(
+                "POST",
+                "/api/google/sessions/%d/save-nas" % session_id,
+                body={"format": "docx", "filename": "report.docx", "overwrite": False},
+            )
+            self.assertEqual(st_nas2, 200)
+            self.assertEqual(n2["rel_path"], "编辑保存/report (1).docx")
+
+            st_nas3, _, n3 = self._req(
+                "POST",
+                "/api/google/sessions/%d/save-nas" % session_id,
+                body={"format": "docx", "filename": "report.docx", "overwrite": True},
+            )
+            self.assertEqual(st_nas3, 200)
+            self.assertEqual(n3["rel_path"], "编辑保存/report.docx")
+            with open(n3["path"], "rb") as fh:
+                self.assertEqual(fh.read(), b"EDITED_DOCX_V3")
+
+            for bad_sub in ("../outside", "/etc", ".open_cache", "1/2026"):
+                st_bad, _, _ = self._req(
+                    "POST",
+                    "/api/google/sessions/%d/save-nas" % session_id,
+                    body={"format": "docx", "subfolder": bad_sub},
+                )
+                self.assertEqual(st_bad, 400, "Expected 400 for subfolder %r" % bad_sub)
+
+            # 8. 删除云端副本
+            st_del, _, _ = self._req("DELETE", "/api/google/sessions/%d" % session_id)
+            self.assertEqual(st_del, 200)
+            self.assertIn("gfile-1", deleted_ids)
+            st_after, _, _ = self._req("GET", "/api/google/sessions/%d" % session_id)
+            self.assertEqual(st_after, 404)
 
 
 if __name__ == "__main__":

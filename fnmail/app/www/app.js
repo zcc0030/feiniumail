@@ -1737,6 +1737,7 @@ function openAttachmentMenu(msg, index, name) {
   var previewUrl = '/api/messages/' + msg.id + '/parts/' + index + '?inline=1&_mt=' + mt;
   // 预览完全在浏览器里渲染，跟有没有飞牛宿主无关，所以放在最前面。
   var canPreview = !!(window.FnmailPreview && window.FnmailPreview.canPreview(label));
+  var canGoogle = !!(window.FnmailPreview && window.FnmailPreview.canGoogleOffice && window.FnmailPreview.canGoogleOffice(label));
   loadFnOsSdk().then(function (sdk) {
     var selfHosted = sdkHasHost(sdk);
     var canOpen = selfHosted || !!openerHostOpenFile();
@@ -1753,6 +1754,8 @@ function openAttachmentMenu(msg, index, name) {
       '<div class="attach-actions">' +
       (canPreview ? '<button class="btn primary block" data-attach="preview">在线预览</button>' : '') +
       (canPreview ? '<div class="hint">「在线预览」直接在本页渲染，不需要 NAS 上的 Office / PDF 应用，也不会上传文件。</div>' : '') +
+      (canGoogle ? '<button class="btn block" data-attach="google">☁️ 用 Google 在线 Office 打开（预览 / 编辑）</button>' : '') +
+      (canGoogle ? '<div class="hint">将附件上传至本人授权的 Google 云端进行在线预览与编辑，编辑完可直接下载、回复/发新邮件或存到 NAS。</div>' : '') +
       (canOpen ? '<button class="btn' + (canPreview ? '' : ' primary') + ' block" data-attach="open">用 NAS 默认应用打开</button>' : '') +
       '<button class="btn block" data-attach="download">直接下载</button>' +
       '<div class="hint">' + hint + '</div>' +
@@ -1767,7 +1770,26 @@ function openAttachmentMenu(msg, index, name) {
           var mode = pick.dataset.attach;
           if (mode === 'preview') {
             closeModal();
-            window.FnmailPreview.open({ name: label, url: previewUrl, downloadUrl: downloadUrl });
+            window.FnmailPreview.open({
+              name: label,
+              url: previewUrl,
+              downloadUrl: downloadUrl,
+              messageId: msg.id,
+              partIndex: index,
+              accountId: msg.account_id,
+              msg: msg
+            });
+            return;
+          }
+          if (mode === 'google') {
+            closeModal();
+            openGoogleOfficeTab({
+              messageId: msg.id,
+              partIndex: index,
+              accountId: msg.account_id,
+              name: label,
+              msg: msg
+            });
             return;
           }
           closeModal();
@@ -2037,7 +2059,7 @@ function openCompose(opts) {
           subject: (subjectInput && subjectInput.value.trim()) || '',
           body: stripSignatureFromHtml(editor),
           attach: (compose.attachments || []).map(function (a) {
-            return (a.ref_message_id || '') + ':' + (a.part_index !== undefined ? a.part_index : '') + ':' + (a.filename || '') + ':' + (a.size || 0);
+            return (a.ref_message_id || '') + ':' + (a.part_index !== undefined ? a.part_index : '') + ':' + (a.staged_id || '') + ':' + (a.filename || '') + ':' + (a.size || 0);
           })
         });
       }
@@ -3823,10 +3845,759 @@ function openLogsTab() {
   return opened;
 }
 
+/* ===================================================================== Google 在线 Office */
+
+function updateGoogleStatusState(googleStatus) {
+  if (!state.boot) state.boot = {};
+  state.boot.google = googleStatus || {};
+  refreshToolsGoogleCard();
+}
+
+function googleStatusHtml(g) {
+  g = g || {};
+  if (g.authorized) {
+    return '<div class="google-status-line">' +
+      '<span class="tag ok">已连接</span>' +
+      '<span>' + esc(g.user_email || 'Google 账号已授权') + '</span>' +
+      '</div>' +
+      '<div class="hint">云端目录：' + esc(g.drive_folder_name || 'FeiniuMail 在线编辑') +
+      ' · 默认保存位置：fnmail/mailbox/' + esc(g.default_save_subfolder || '编辑保存') +
+      (g.proxy_url ? ' · 代理：' + esc(g.proxy_url) : '') + '</div>';
+  }
+  if (g.configured) {
+    return '<div class="google-status-line">' +
+      '<span class="tag">已填凭据 · 未授权</span>' +
+      '<span class="hint" style="margin:0">Client ID 已保存，请完成 OAuth 授权以启用在线编辑。</span>' +
+      '</div>';
+  }
+  return '<div class="google-status-line">' +
+    '<span class="tag">未配置</span>' +
+    '<span class="hint" style="margin:0">配置 Google OAuth 凭据并授权后，可将邮件附件直接打开为 Google Docs / Sheets / Slides 进行在线编辑、下载、回复或存到 NAS。</span>' +
+    '</div>';
+}
+
+function refreshToolsGoogleCard() {
+  var box = $('[data-tool-el="googleStatusBox"]');
+  if (!box) return;
+  var g = (state.boot && state.boot.google) || {};
+  box.innerHTML = googleStatusHtml(g);
+  var disBtn = $('[data-act="google-disconnect"]');
+  if (disBtn) disBtn.style.display = g.authorized ? '' : 'none';
+}
+
+function replaceFileExt(filename, newExt) {
+  var text = String(filename || 'document').trim() || 'document';
+  var ext = String(newExt || '').replace(/^\./, '').toLowerCase();
+  if (!ext) return text;
+  var dot = text.lastIndexOf('.');
+  var base = dot > 0 ? text.slice(0, dot) : text;
+  return base + '.' + ext;
+}
+
+function stripFileExt(filename) {
+  var text = String(filename || 'document').trim();
+  var dot = text.lastIndexOf('.');
+  return dot > 0 ? text.slice(0, dot) : (text || 'document');
+}
+
+function fmtIsoTime(iso) {
+  if (!iso) return '';
+  var d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return fmtFull(Math.floor(d.getTime() / 1000));
+}
+
+function openGoogleSetupModal(onAuthorized) {
+  var pollTimer = null;
+  var msgHandler = null;
+  var activeAuthTab = 'device';
+  var lastWebState = '';
+  var lastWebRedirect = '';
+
+  function stopBackgroundWatchers() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (msgHandler && typeof window !== 'undefined' && window.removeEventListener) {
+      window.removeEventListener('message', msgHandler);
+      msgHandler = null;
+    }
+  }
+
+  openModal(
+    modalHeader('配置 Google 在线 Office 套件') +
+    '<div class="modal-body">' +
+    '  <div data-gset="statusBox"><div class="hint">正在读取当前配置状态…</div></div>' +
+    '  <details class="oauth-guide">' +
+    '    <summary>首次使用？展开 3 步获取免费 Google OAuth 凭据（仅需配置一次）</summary>' +
+    '    <ol>' +
+    '      <li>打开 <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>，创建项目并启用 <b>Google Drive API</b>。</li>' +
+    '      <li>在「OAuth 同意屏幕」中选择「外部」，添加你自己的 Gmail 为测试用户；权限范围仅申请最小非敏感权限 <code>drive.file</code>（无法访问你网盘里的其他文件）。</li>' +
+    '      <li>在「凭据 → 创建凭据 → OAuth 客户端 ID」中选择：<br>' +
+    '        · 推荐：<b>电视和输入受限设备 (TVs and Limited Input devices)</b>（局域网 IP 免回调地址，最省心）；<br>' +
+    '        · 或：<b>桌面应用 (Desktop app)</b> / <b>Web 应用</b>（使用下方「浏览器跳转 / 粘贴回调授权」）。创建后可下载 JSON 一键导入。</li>' +
+    '    </ol>' +
+    '  </details>' +
+    '  <div class="field-row" style="align-items:center;margin-bottom:8px">' +
+    '    <label class="btn small" style="flex:0 0 auto;cursor:pointer">📂 导入 client_secret_*.json<input data-gset="jsonFile" type="file" accept=".json,application/json" style="display:none"></label>' +
+    '    <span class="hint" style="margin:0">仅在本地浏览器解析提取 Client ID / Secret，不会上传原始 JSON 文件。</span>' +
+    '  </div>' +
+    '  <div class="field"><label>OAuth Client ID</label><input data-gset="clientId" type="text" placeholder="例如：1234567890-xxxx.apps.googleusercontent.com"></div>' +
+    '  <div class="field"><label>OAuth Client Secret</label><input data-gset="clientSecret" type="password" placeholder="已保存则留空保持不变"></div>' +
+    '  <div class="field-row">' +
+    '    <div class="field"><label>HTTP 代理地址（可选，国内 NAS 网络推荐）</label><input data-gset="proxyUrl" type="text" placeholder="例如：http://192.168.1.2:7890"></div>' +
+    '    <div class="field"><label>Google Drive 专用目录名</label><input data-gset="driveFolder" type="text" placeholder="FeiniuMail 在线编辑"></div>' +
+    '  </div>' +
+    '  <div class="field-row" style="align-items:flex-end">' +
+    '    <div class="field"><label>默认保存到 NAS 的子目录（位于 fnmail/mailbox/ 下）</label><input data-gset="saveSubfolder" type="text" placeholder="编辑保存"></div>' +
+    '    <div class="field" style="flex:0 0 auto"><button class="btn" data-gact="save-config">保存配置</button></div>' +
+    '  </div>' +
+    '  <div class="oauth-tabs">' +
+    '    <button type="button" class="is-active" data-gtab="device">方式一：设备码快捷授权（推荐，适配局域网 IP）</button>' +
+    '    <button type="button" data-gtab="web">方式二：浏览器跳转 / 粘贴回调授权（桌面或 Web 客户端）</button>' +
+    '  </div>' +
+    '  <div data-gpanel="device">' +
+    '    <div class="hint">适用于 Google Cloud「电视和输入受限设备」类型客户端：无需设置回调地址，用手机或电脑打开链接输入授权码即可完成绑定。</div>' +
+    '    <div style="margin-top:8px"><button class="btn primary" data-gact="device-start">获取设备授权码</button></div>' +
+    '    <div data-gset="deviceBox"></div>' +
+    '  </div>' +
+    '  <div data-gpanel="web" style="display:none">' +
+    '    <div class="hint">若创建的是「桌面应用 (Desktop app)」请点击下方「生成桌面授权链接」；若创建的是「Web 应用」，请先把 <code>' + esc(location.origin + '/api/google/oauth/callback') + '</code> 加入 Google Cloud 授权重定向 URI，再点「自动回调授权」。</div>' +
+    '    <div class="field-row" style="margin-top:8px;flex-wrap:wrap;gap:8px">' +
+    '      <button class="btn primary" data-gact="web-loopback" style="flex:0 0 auto">生成桌面授权链接（127.0.0.1 粘贴兑换）</button>' +
+    '      <button class="btn" data-gact="web-auto" style="flex:0 0 auto">使用当前地址自动回调授权</button>' +
+    '    </div>' +
+    '    <div data-gset="webLinkBox" style="margin-top:8px"></div>' +
+    '    <div class="field" style="margin-top:10px">' +
+    '      <label>授权完成后，粘贴浏览器跳转后的完整地址栏链接（或授权码）</label>' +
+    '      <div class="field-row">' +
+    '        <input data-gset="webCodeInput" type="text" placeholder="例如：http://127.0.0.1/?state=...&code=...">' +
+    '        <button class="btn primary" data-gact="web-exchange" style="flex:0 0 auto">确认绑定</button>' +
+    '      </div>' +
+    '    </div>' +
+    '  </div>' +
+    '</div>' +
+    '<div class="modal-foot">' +
+    '  <button class="btn danger" data-gact="disconnect" style="display:none">断开授权</button>' +
+    '  <div class="spacer"></div>' +
+    '  <button class="btn ghost" data-act="close-modal">关闭</button>' +
+    '</div>',
+    {
+      wide: true,
+      onClose: stopBackgroundWatchers,
+      onMount: function (wrapper) {
+        function gEl(name) { return $('[data-gset="' + name + '"]', wrapper); }
+
+        function applyStatus(g) {
+          updateGoogleStatusState(g);
+          var box = gEl('statusBox');
+          if (box) box.innerHTML = googleStatusHtml(g);
+          if (gEl('clientId') && !gEl('clientId').value && g.client_id) gEl('clientId').value = g.client_id;
+          if (gEl('clientSecret')) {
+            gEl('clientSecret').placeholder = g.has_client_secret ? '已加密保存，留空保持不变' : '请输入 Client Secret';
+          }
+          if (gEl('proxyUrl') && !gEl('proxyUrl').value && g.proxy_url) gEl('proxyUrl').value = g.proxy_url;
+          if (gEl('driveFolder') && !gEl('driveFolder').value) gEl('driveFolder').value = g.drive_folder_name || 'FeiniuMail 在线编辑';
+          if (gEl('saveSubfolder') && !gEl('saveSubfolder').value) gEl('saveSubfolder').value = g.default_save_subfolder || '编辑保存';
+          var disBtn = $('[data-gact="disconnect"]', wrapper);
+          if (disBtn) disBtn.style.display = g.authorized ? '' : 'none';
+        }
+
+        function saveCurrentConfig() {
+          var body = {
+            client_id: gEl('clientId').value.trim(),
+            proxy_url: gEl('proxyUrl').value.trim(),
+            drive_folder_name: gEl('driveFolder').value.trim() || 'FeiniuMail 在线编辑',
+            default_save_subfolder: gEl('saveSubfolder').value.trim() || '编辑保存'
+          };
+          var secretVal = gEl('clientSecret').value.trim();
+          if (secretVal) body.client_secret = secretVal;
+          return api('/api/google/config', { method: 'POST', body: body }).then(function (data) {
+            gEl('clientSecret').value = '';
+            applyStatus(data.google);
+            return data.google;
+          });
+        }
+
+        function finishAuthorized(g) {
+          stopBackgroundWatchers();
+          applyStatus(g);
+          toast('Google 账号授权成功' + (g.user_email ? '：' + g.user_email : ''), 'ok');
+          closeModal();
+          if (typeof onAuthorized === 'function') onAuthorized(g);
+        }
+
+        function switchTab(name) {
+          activeAuthTab = name;
+          $$('[data-gtab]', wrapper).forEach(function (b) {
+            b.classList.toggle('is-active', b.dataset.gtab === name);
+          });
+          $$('[data-gpanel]', wrapper).forEach(function (p) {
+            p.style.display = p.dataset.gpanel === name ? '' : 'none';
+          });
+        }
+
+        api('/api/google/status').then(function (data) { applyStatus(data.google || {}); }).catch(function (err) {
+          toast(err.message, 'err');
+        });
+
+        var jsonInput = gEl('jsonFile');
+        if (jsonInput) {
+          jsonInput.addEventListener('change', function () {
+            var file = jsonInput.files && jsonInput.files[0];
+            if (!file) return;
+            var reader = new FileReader();
+            reader.onload = function () {
+              try {
+                var obj = JSON.parse(String(reader.result || '{}'));
+                var sec = obj.installed || obj.web || obj;
+                if (!sec || !sec.client_id) throw new Error('未在 JSON 中找到 client_id 字段');
+                gEl('clientId').value = String(sec.client_id).trim();
+                if (sec.client_secret) gEl('clientSecret').value = String(sec.client_secret).trim();
+                if (obj.installed) switchTab('web');
+                toast('已导入 OAuth 凭据，请点击「保存配置」或直接开始授权', 'ok');
+              } catch (err) {
+                toast('JSON 解析失败：' + err.message, 'err');
+              }
+              jsonInput.value = '';
+            };
+            reader.readAsText(file);
+          });
+        }
+
+        if (typeof window !== 'undefined' && window.addEventListener) {
+          msgHandler = function (event) {
+            if (event.origin !== location.origin) return;
+            var data = event.data;
+            if (!data || data.type !== 'fnmail-google-auth') return;
+            if (data.ok) {
+              api('/api/google/status').then(function (res) { finishAuthorized(res.google || {}); }).catch(function () {});
+            } else {
+              toast(data.message || 'Google 授权失败', 'err');
+            }
+          };
+          window.addEventListener('message', msgHandler);
+        }
+
+        wrapper.addEventListener('click', function (event) {
+          var tabBtn = event.target.closest('[data-gtab]');
+          if (tabBtn) { switchTab(tabBtn.dataset.gtab); return; }
+
+          var actBtn = event.target.closest('[data-gact]');
+          if (!actBtn) return;
+          var act = actBtn.dataset.gact;
+
+          if (act === 'save-config') {
+            saveCurrentConfig().then(function () { toast('Google Office 配置已保存', 'ok'); })
+              .catch(function (err) { toast(err.message, 'err'); });
+            return;
+          }
+
+          if (act === 'disconnect') {
+            confirmBox('断开 Google 授权', '确定要断开当前 Google 账号授权吗？本地邮件与已保存到 NAS 的文件不会受影响。', function () {
+              api('/api/google/disconnect', { method: 'POST', body: {} }).then(function (data) {
+                applyStatus(data.google || {});
+                toast('已断开 Google 授权', 'ok');
+              }).catch(function (err) { toast(err.message, 'err'); });
+            });
+            return;
+          }
+
+          if (act === 'device-start') {
+            stopBackgroundWatchers();
+            saveCurrentConfig().then(function () {
+              return api('/api/google/oauth/device/start', { method: 'POST', body: {} });
+            }).then(function (info) {
+              var box = gEl('deviceBox');
+              if (box) {
+                box.innerHTML =
+                  '<div class="oauth-code-box">' +
+                  '  <div class="hint" style="margin:0">请打开下面链接并输入授权码完成绑定（等待确认中…）</div>' +
+                  '  <div class="oauth-user-code">' + esc(info.user_code) + '</div>' +
+                  '  <a class="btn primary" href="' + esc(info.verification_url) + '" target="_blank" rel="noopener">↗ 打开 ' + esc(info.verification_url) + '</a>' +
+                  '  <div data-gset="pollStatus" class="hint" style="margin-top:8px">正在自动等待你的 Google 账号确认…</div>' +
+                  '</div>';
+              }
+              var intervalMs = Math.max(3, Number(info.interval || 5)) * 1000;
+              pollTimer = setInterval(function () {
+                api('/api/google/oauth/device/poll', { method: 'POST', body: { device_code: info.device_code } })
+                  .then(function (res) {
+                    if (res.status === 'authorized') {
+                      finishAuthorized(res.google || {});
+                      return;
+                    }
+                    var pStatus = gEl('pollStatus');
+                    if (pStatus) {
+                      pStatus.textContent = res.status === 'slow_down'
+                        ? 'Google 要求放慢查询频率，仍在等待授权确认…'
+                        : '正在自动等待你在 Google 页面完成授权确认…';
+                    }
+                  })
+                  .catch(function (err) {
+                    stopBackgroundWatchers();
+                    var pStatus = gEl('pollStatus');
+                    if (pStatus) pStatus.textContent = '授权已停止：' + err.message;
+                    toast(err.message, 'err');
+                  });
+              }, intervalMs);
+            }).catch(function (err) {
+              toast(err.message, 'err');
+            });
+            return;
+          }
+
+          if (act === 'web-loopback' || act === 'web-auto') {
+            var redirectUri = act === 'web-auto'
+              ? (location.origin + '/api/google/oauth/callback')
+              : 'http://127.0.0.1';
+            saveCurrentConfig().then(function () {
+              return api('/api/google/oauth/web/start', { method: 'POST', body: { redirect_uri: redirectUri } });
+            }).then(function (res) {
+              lastWebState = res.state || '';
+              lastWebRedirect = res.redirect_uri || redirectUri;
+              var box = gEl('webLinkBox');
+              if (box) {
+                box.innerHTML = '<div class="hint" style="margin:0">' +
+                  '已生成授权链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开 Google 授权页</a>' +
+                  (act === 'web-loopback'
+                    ? '。授权后浏览器会跳转到无法访问的 <code>http://127.0.0.1/?state=...&code=...</code>，这是正常现象，请直接复制<b>完整地址栏链接</b>粘贴到下方输入框并点「确认绑定」。'
+                    : '。授权完成后窗口会自动通知本页并关闭。') +
+                  '</div>';
+              }
+              try { window.open(res.auth_url, '_blank', 'noopener'); } catch (e) { /* 忽略弹窗拦截 */ }
+            }).catch(function (err) {
+              toast(err.message, 'err');
+            });
+            return;
+          }
+
+          if (act === 'web-exchange') {
+            var rawInput = (gEl('webCodeInput') && gEl('webCodeInput').value.trim()) || '';
+            if (!rawInput) { toast('请先粘贴授权后的回调链接或授权码', 'err'); return; }
+            api('/api/google/oauth/web/exchange', {
+              method: 'POST',
+              body: {
+                code_or_url: rawInput,
+                redirect_uri: lastWebRedirect || '',
+                state: lastWebState || '',
+                verify_state: true
+              }
+            }).then(function (data) {
+              finishAuthorized(data.google || {});
+            }).catch(function (err) {
+              toast(err.message, 'err');
+            });
+          }
+        });
+      }
+    }
+  );
+}
+
+function openGoogleSaveNasModal(sessionData, exportExt, exportFilename, onSaved) {
+  var defaultSub = (sessionData && sessionData.default_save_subfolder) ||
+    ((state.boot && state.boot.google && state.boot.google.default_save_subfolder) || '编辑保存');
+  var sessionId = sessionData.session.id;
+  openModal(
+    modalHeader('保存到 NAS 共享目录') +
+    '<div class="modal-body">' +
+    '  <div class="hint" style="margin-bottom:10px">文件将直接从 Google 云端导出最新编辑版本并写入飞牛共享目录：<code>应用文件 / fnmail / mailbox /</code></div>' +
+    '  <div class="field"><label>目标子目录（相对 mailbox/，可填如「编辑保存」或「合同/2026」）</label>' +
+    '    <input data-gnas="subfolder" type="text" value="' + esc(defaultSub) + '"></div>' +
+    '  <div class="field"><label>保存文件名（格式：.' + esc(exportExt) + '）</label>' +
+    '    <input data-gnas="filename" type="text" value="' + esc(exportFilename) + '"></div>' +
+    '  <div class="field">' +
+    '    <label style="display:flex;align-items:center;gap:6px;cursor:pointer">' +
+    '      <input data-gnas="overwrite" type="checkbox"> 同名文件直接覆盖（不勾选则自动编号保留，如 report (1).' + esc(exportExt) + '）' +
+    '    </label>' +
+    '  </div>' +
+    '</div>' +
+    '<div class="modal-foot">' +
+    '  <div class="spacer"></div>' +
+    '  <button class="btn ghost" data-act="close-modal">取消</button>' +
+    '  <button class="btn primary" data-gnas-act="save">立即保存到 NAS</button>' +
+    '</div>',
+    {
+      onMount: function (wrapper) {
+        var btn = $('[data-gnas-act="save"]', wrapper);
+        if (!btn) return;
+        btn.addEventListener('click', function () {
+          var subfolder = $('[data-gnas="subfolder"]', wrapper).value.trim();
+          var filename = $('[data-gnas="filename"]', wrapper).value.trim();
+          var overwrite = !!$('[data-gnas="overwrite"]', wrapper).checked;
+          btn.disabled = true;
+          btn.textContent = '正在导出并保存…';
+          api('/api/google/sessions/' + sessionId + '/save-nas', {
+            method: 'POST',
+            body: { format: exportExt, subfolder: subfolder, filename: filename, overwrite: overwrite }
+          }).then(function (res) {
+            closeModal();
+            toast('已保存到 NAS：' + res.rel_path, 'ok');
+            if (typeof onSaved === 'function') onSaved(res);
+          }).catch(function (err) {
+            btn.disabled = false;
+            btn.textContent = '立即保存到 NAS';
+            toast(err.message, 'err');
+          });
+        });
+      }
+    }
+  );
+}
+
+function ensureOrigMessageForReply(opts) {
+  var msg = opts && opts.msg;
+  if (msg && msg.id && (msg.text !== undefined || msg.quote_html !== undefined) && msg.from !== undefined) {
+    return Promise.resolve(msg);
+  }
+  if (!opts || !opts.messageId) return Promise.resolve(null);
+  return api('/api/messages/' + opts.messageId).then(function (data) {
+    return (data && data.message) || null;
+  });
+}
+
+function openGoogleOfficeTab(opts) {
+  opts = opts || {};
+  var messageId = opts.messageId;
+  var partIndex = opts.partIndex;
+  var label = opts.name || '附件';
+  if (!messageId || partIndex === undefined || partIndex === null) {
+    toast('缺少原邮件附件信息，无法启动 Google 在线编辑', 'err');
+    return;
+  }
+
+  var knownGoogle = state.boot && state.boot.google;
+  if (knownGoogle && !knownGoogle.authorized) {
+    openGoogleSetupModal(function () { openGoogleOfficeTab(opts); });
+    return;
+  }
+
+  var tabKey = 'google-office:' + messageId + ':' + partIndex;
+  var opened = openWorkTab({
+    key: tabKey,
+    icon: '☁️',
+    title: '云端编辑：' + label,
+    cls: 'google-office-tab',
+    html:
+      '<div class="google-deck">' +
+      '  <div class="google-deck-row">' +
+      '    <strong data-go-el="docTitle">' + esc(label) + '</strong>' +
+      '    <span class="google-badge" data-go-el="kindBadge">Google Office</span>' +
+      '    <span class="google-meta" data-go-el="metaText">正在准备云端文档…</span>' +
+      '    <div class="spacer"></div>' +
+      '    <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+      '  </div>' +
+      '</div>' +
+      '<div class="google-stage"><div class="preview-status">正在连接 Google Drive 并转换文档格式，请稍候…</div></div>',
+    onMount: function (panel, tabId) {
+      var sessionData = null;
+      var viewMode = 'deck';
+      var lastSaved = null;
+
+      function goEl(name) { return $('[data-go-el="' + name + '"]', panel); }
+
+      function currentExport() {
+        var fmtSel = goEl('exportFmt');
+        var nameInput = goEl('exportName');
+        var fmt = (fmtSel && fmtSel.value) || (sessionData && sessionData.default_export_ext) || 'docx';
+        var fname = (nameInput && nameInput.value.trim()) || replaceFileExt(label, fmt);
+        return { format: fmt, filename: fname };
+      }
+
+      function renderStage() {
+        var stage = $('.google-stage', panel);
+        if (!stage || !sessionData) return;
+        var s = sessionData.session;
+        stage.classList.toggle('is-frame', viewMode !== 'deck');
+        $$('[data-go-view]', panel).forEach(function (b) {
+          b.classList.toggle('is-active', b.dataset.goView === viewMode);
+        });
+
+        if (viewMode === 'preview') {
+          stage.innerHTML =
+            '<div class="google-frame-tip">' +
+            '  <span>当前为内嵌只读预览视图。若浏览器拦截跨站 Cookie 导致无法显示，请点击右侧在新窗口打开完整编辑器。</span>' +
+            '  <div class="spacer"></div>' +
+            '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开完整 Google 编辑器</a>' +
+            '</div>' +
+            '<iframe class="google-office-frame" referrerpolicy="no-referrer" src="' + esc(s.preview_url) + '"></iframe>';
+          return;
+        }
+        if (viewMode === 'edit') {
+          stage.innerHTML =
+            '<div class="google-frame-tip">' +
+            '  <span>提示：Google Docs/Sheets/Slides 完整编辑器限制了跨域 iframe 嵌入，在局域网 HTTP 下可能无法读取登录态；若提示登录或空白，请改用「新窗口打开完整 Google 编辑器」。</span>' +
+            '  <div class="spacer"></div>' +
+            '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开完整 Google 编辑器</a>' +
+            '</div>' +
+            '<iframe class="google-office-frame" referrerpolicy="no-referrer" src="' + esc(s.edit_url + '?embedded=true') + '"></iframe>';
+          return;
+        }
+
+        var savedHtml = '';
+        if (lastSaved) {
+          savedHtml =
+            '<div class="google-saved-banner">' +
+            '  <span>✅ 已保存到 NAS：<code>fnmail/mailbox/' + esc(lastSaved.rel_path) + '</code>（' + esc(fmtSize(lastSaved.size)) + '）</span>' +
+            '  <div class="spacer"></div>' +
+            '  <button class="btn small" data-go-act="open-nas-file">用 NAS 默认应用打开</button>' +
+            '</div>';
+        }
+        stage.innerHTML =
+          '<div class="google-launch-card">' +
+          '  <h4>' + esc(s.google_icon || '☁️') + ' ' + esc(s.orig_filename) + '</h4>' +
+          '  <p>已转换为 <b>' + esc(s.google_kind_label) + '</b> 并保存在你的 Google Drive 专属目录中。Google 编辑器会自动实时保存你的每一次修改。</p>' +
+          '  <ol class="google-launch-steps">' +
+          '    <li>点击下方「在新窗口打开完整 Google 编辑器」进行在线预览与编辑（避免浏览器拦截跨域 iframe Cookie）。</li>' +
+          '    <li>编辑完成后回到本标签页，直接在上方工具栏选择导出格式并点击：<b>下载到本地</b>、<b>编辑完直接回复 / 发新邮件</b> 或 <b>直接存到 NAS</b>。</li>' +
+          '    <li>无需再使用云端副本时，可点击「删除云端副本」释放你的 Google Drive 空间。</li>' +
+          '  </ol>' +
+          '  <div class="google-launch-btns">' +
+          '    <a class="btn primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 在新窗口打开完整 Google 编辑器</a>' +
+          '    <button class="btn" data-go-view="preview">👁 切换到内嵌预览视图</button>' +
+          '    <button class="btn ghost" data-go-act="sync">🔄 刷新云端修改时间</button>' +
+          '  </div>' +
+          savedHtml +
+          '</div>';
+      }
+
+      function renderWorkspace(data) {
+        sessionData = data;
+        var s = data.session;
+        setWorkTabTitle(tabId, '云端编辑：' + s.orig_filename);
+        var formats = data.export_formats || [];
+        var defExt = data.default_export_ext || (formats[0] && formats[0].ext) || 'docx';
+        var defName = data.default_export_filename || replaceFileExt(s.orig_filename, defExt);
+        var metaPieces = [];
+        metaPieces.push(data.reused ? '已复用云端会话' : '已新上传并转换');
+        if (s.remote_modified_time) metaPieces.push('云端更新：' + fmtIsoTime(s.remote_modified_time));
+
+        var deck = $('.google-deck', panel);
+        deck.innerHTML =
+          '<div class="google-deck-row">' +
+          '  <strong data-go-el="docTitle" title="' + esc(s.orig_filename) + '">' + esc(s.orig_filename) + '</strong>' +
+          '  <span class="google-badge">' + esc((s.google_icon || '☁️') + ' ' + (s.google_short_label || 'Google')) + '</span>' +
+          '  <span class="google-meta" data-go-el="metaText">' + esc(metaPieces.join(' · ')) + '</span>' +
+          '  <div class="spacer"></div>' +
+          '  <div class="google-view-switch">' +
+          '    <button type="button" data-go-view="deck">操作面板</button>' +
+          '    <button type="button" data-go-view="preview">内嵌预览</button>' +
+          '    <button type="button" data-go-view="edit">尝试内嵌编辑</button>' +
+          '  </div>' +
+          '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开 Google 编辑器</a>' +
+          '  <button class="btn small" data-go-act="sync">🔄 同步状态</button>' +
+          '  <button class="btn small" data-go-act="reupload">重新上传原附件</button>' +
+          '  <button class="btn small danger" data-go-act="delete-cloud">🗑 删除云端副本</button>' +
+          '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+          '</div>' +
+          '<div class="google-export-bar">' +
+          '  <label>导出格式</label>' +
+          '  <select data-go-el="exportFmt">' +
+          formats.map(function (f) {
+            return '<option value="' + esc(f.ext) + '"' + (f.ext === defExt ? ' selected' : '') + '>' + esc(f.label) + '</option>';
+          }).join('') +
+          '  </select>' +
+          '  <label>文件名</label>' +
+          '  <input data-go-el="exportName" type="text" value="' + esc(defName) + '">' +
+          '  <div class="google-export-actions">' +
+          '    <button class="btn small primary" data-go-act="download">⬇ 下载到本地</button>' +
+          '    <button class="btn small" data-go-act="reply">↩ 编辑完直接回复</button>' +
+          '    <button class="btn small" data-go-act="reply-all">↩ 回复全部</button>' +
+          '    <button class="btn small" data-go-act="new-mail">✉ 编辑完发新邮件</button>' +
+          '    <button class="btn small" data-go-act="save-nas">💾 直接存到 NAS</button>' +
+          '  </div>' +
+          '</div>';
+
+        var fmtSel = goEl('exportFmt');
+        var nameInput = goEl('exportName');
+        if (fmtSel && nameInput) {
+          fmtSel.addEventListener('change', function () {
+            nameInput.value = replaceFileExt(nameInput.value || s.orig_filename, fmtSel.value);
+          });
+        }
+        renderStage();
+      }
+
+      function loadSession(forceNew) {
+        var stage = $('.google-stage', panel);
+        if (stage) {
+          stage.classList.remove('is-frame');
+          stage.innerHTML = '<div class="preview-status">' + (forceNew ? '正在重新上传原附件到 Google Drive…' : '正在连接 Google Drive 并准备在线文档…') + '</div>';
+        }
+        return api('/api/messages/' + messageId + '/parts/' + partIndex + '/google-open', {
+          method: 'POST',
+          body: { force_new: !!forceNew }
+        }).then(function (data) {
+          renderWorkspace(data);
+        }).catch(function (err) {
+          if (err && err.status === 401) {
+            openGoogleSetupModal(function () { loadSession(forceNew); });
+          }
+          if (stage) {
+            stage.innerHTML =
+              '<div class="preview-status err">' + esc(err.message || '打开 Google 在线文档失败') +
+              '<div style="margin-top:12px">' +
+              '  <button class="btn small primary" data-go-act="open-setup">检查 Google 授权配置</button> ' +
+              '  <button class="btn small" data-go-act="retry">重试</button>' +
+              '</div></div>';
+          }
+          toast(err.message, 'err');
+        });
+      }
+
+      function stageAndCompose(mode, triggerBtn) {
+        if (!sessionData) return;
+        var exp = currentExport();
+        var origText = triggerBtn ? triggerBtn.textContent : '';
+        if (triggerBtn) { triggerBtn.disabled = true; triggerBtn.textContent = '正在导出附件…'; }
+        var origMsgPromise = (mode === 'reply' || mode === 'reply-all')
+          ? ensureOrigMessageForReply(opts)
+          : Promise.resolve(null);
+        Promise.all([
+          origMsgPromise,
+          api('/api/google/sessions/' + sessionData.session.id + '/stage-mail', {
+            method: 'POST',
+            body: { format: exp.format, filename: exp.filename }
+          })
+        ]).then(function (results) {
+          var origMsg = results[0];
+          var staged = results[1];
+          if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = origText; }
+          if (mode === 'new-mail' || !origMsg) {
+            openCompose({
+              accountId: opts.accountId || (sessionData.session && sessionData.session.account_id) || undefined,
+              subject: stripFileExt(staged.filename),
+              attachments: [staged]
+            });
+            toast('已将最新编辑版挂载至新邮件草稿', 'ok');
+            return;
+          }
+          var subject = origMsg.subject || '';
+          var targets = mode === 'reply-all'
+            ? buildReplyAllTargets(origMsg)
+            : { to: replyTargetText(origMsg), cc: '' };
+          openCompose({
+            accountId: origMsg.account_id,
+            to: targets.to,
+            cc: targets.cc,
+            subject: /^re:/i.test(subject) ? subject : 'Re: ' + subject,
+            html: quoteHtml(origMsg, false),
+            inReplyTo: origMsg.message_id || '',
+            references: (origMsg.references ? origMsg.references + ' ' : '') + (origMsg.message_id || ''),
+            attachments: [staged]
+          });
+          toast('已将最新编辑版挂载至回复邮件', 'ok');
+        }).catch(function (err) {
+          if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = origText; }
+          toast(err.message, 'err');
+        });
+      }
+
+      panel.addEventListener('click', function (event) {
+        var viewBtn = event.target.closest('[data-go-view]');
+        if (viewBtn && sessionData) {
+          viewMode = viewBtn.dataset.goView;
+          renderStage();
+          return;
+        }
+        var actBtn = event.target.closest('[data-go-act]');
+        if (!actBtn) return;
+        var act = actBtn.dataset.goAct;
+        if (act === 'open-setup') { openGoogleSetupModal(function () { loadSession(false); }); return; }
+        if (act === 'retry') { loadSession(false); return; }
+        if (!sessionData) return;
+
+        if (act === 'sync') {
+          api('/api/google/sessions/' + sessionData.session.id + '?sync=1').then(function (data) {
+            renderWorkspace(data);
+            toast('已同步云端最新状态', 'ok');
+          }).catch(function (err) { toast(err.message, 'err'); });
+          return;
+        }
+        if (act === 'reupload') {
+          confirmBox('重新上传原附件', '将把原邮件中的初始附件重新上传为新的 Google 在线文档副本（不会覆盖你之前在云端的旧副本）。确定继续吗？', function () {
+            loadSession(true);
+          });
+          return;
+        }
+        if (act === 'download') {
+          var exp = currentExport();
+          var dlUrl = '/api/google/sessions/' + sessionData.session.id +
+            '/download?format=' + encodeURIComponent(exp.format) +
+            '&filename=' + encodeURIComponent(exp.filename) +
+            '&_gt=' + encodeURIComponent(sessionData.download_ticket || '');
+          triggerDownload(dlUrl);
+          toast('正在从 Google 云端导出并下载「' + exp.filename + '」', 'ok');
+          return;
+        }
+        if (act === 'reply' || act === 'reply-all' || act === 'new-mail') {
+          stageAndCompose(act, actBtn);
+          return;
+        }
+        if (act === 'save-nas') {
+          var sExp = currentExport();
+          openGoogleSaveNasModal(sessionData, sExp.format, sExp.filename, function (res) {
+            lastSaved = res;
+            if (viewMode === 'deck') renderStage();
+          });
+          return;
+        }
+        if (act === 'open-nas-file' && lastSaved && lastSaved.path) {
+          loadFnOsSdk().then(function (sdk) {
+            if (sdkHasHost(sdk)) return Promise.resolve(sdk.openFile(lastSaved.path));
+            var bridge = openerHostOpenFile();
+            if (bridge) return Promise.resolve(bridge(lastSaved.path));
+            throw new Error('当前环境为独立浏览器，无法直接调起 NAS 默认应用；请在飞牛「文件管理 → 应用文件 → fnmail → mailbox」查看');
+          }).then(function () {
+            toast('已调起 NAS 默认应用打开', 'ok');
+          }).catch(function (err) {
+            toast(err.message, 'err');
+          });
+          return;
+        }
+        if (act === 'delete-cloud') {
+          confirmBox('删除云端副本', '确定要删除 Google Drive 上的这份在线编辑副本吗？（原邮件附件与已保存到 NAS 的文件不受影响）', function () {
+            api('/api/google/sessions/' + sessionData.session.id, { method: 'DELETE' }).then(function () {
+              toast('已删除 Google 云端副本', 'ok');
+              closeWorkTab(tabId);
+            }).catch(function (err) { toast(err.message, 'err'); });
+          });
+        }
+      });
+
+      if (!knownGoogle) {
+        api('/api/google/status').then(function (res) {
+          updateGoogleStatusState(res.google || {});
+          if (!res.google || !res.google.authorized) {
+            openGoogleSetupModal(function () { loadSession(false); });
+            var stage = $('.google-stage', panel);
+            if (stage) {
+              stage.innerHTML = '<div class="preview-status">请先在弹出的窗口中完成 Google 账号授权配置。</div>';
+            }
+            return;
+          }
+          loadSession(false);
+        }).catch(function (err) {
+          toast(err.message, 'err');
+        });
+      } else {
+        loadSession(false);
+      }
+    }
+  });
+  return opened;
+}
+
+if (typeof window !== 'undefined') {
+  window.FnmailGoogleOffice = {
+    open: openGoogleOfficeTab,
+    openSetup: openGoogleSetupModal
+  };
+}
+
 /* ===================================================================== 工具 */
 
 function openToolsTab() {
   var appPort = (state.boot && state.boot.app && state.boot.app.port) || '';
+  var googleState = (state.boot && state.boot.google) || {};
   return openWorkTab({
     key: 'view:tools',
     viewName: 'tools',
@@ -3844,6 +4615,15 @@ function openToolsTab() {
       '      <button class="btn ghost" data-act="port-scan" style="flex:0 0 auto">常用端口扫描</button>' +
       '    </div>' +
       '    <div data-tool-el="portResult" class="hint" style="margin-top:8px">当前服务端口：' + esc(appPort) + '</div>' +
+      '  </div>' +
+      '  <div class="card">' +
+      '    <div class="card-title">Google 在线 Office 套件</div>' +
+      '    <div data-tool-el="googleStatusBox">' + googleStatusHtml(googleState) + '</div>' +
+      '    <div class="field-row" style="margin-top:10px;flex-wrap:wrap;gap:8px">' +
+      '      <button class="btn primary" data-act="google-setup" style="flex:0 0 auto">配置 / 授权 Google 账号</button>' +
+      '      <button class="btn" data-act="google-refresh" style="flex:0 0 auto">刷新状态</button>' +
+      '      <button class="btn danger" data-act="google-disconnect" style="flex:0 0 auto;' + (googleState.authorized ? '' : 'display:none') + '">断开授权</button>' +
+      '    </div>' +
       '  </div>' +
       '  <div class="card">' +
       '    <div class="card-title">修改访问口令</div>' +
@@ -3867,6 +4647,7 @@ function openToolsTab() {
       '</div></div>',
     onMount: function (panel) {
       panel.addEventListener('click', function (event) { onToolsClick(event, panel); });
+      api('/api/google/status').then(function (res) { updateGoogleStatusState(res.google || {}); }).catch(function () { });
       api('/api/env').then(function (data) {
         var box = $('[data-tool-el="envBox"]', panel);
         if (!box) return;
@@ -3890,6 +4671,26 @@ function openToolsTab() {
 function onToolsClick(event, panel) {
   function toolEl(name) { return $('[data-tool-el="' + name + '"]', panel); }
   var target = event.target;
+  if (target.closest('[data-act="google-setup"]')) {
+    openGoogleSetupModal();
+    return;
+  }
+  if (target.closest('[data-act="google-refresh"]')) {
+    api('/api/google/status').then(function (res) {
+      updateGoogleStatusState(res.google || {});
+      toast('已刷新 Google 授权状态', 'ok');
+    }).catch(function (err) { toast(err.message, 'err'); });
+    return;
+  }
+  if (target.closest('[data-act="google-disconnect"]')) {
+    confirmBox('断开 Google 授权', '确定要断开当前 Google 账号授权吗？本地邮件与已保存到 NAS 的文件不会受影响。', function () {
+      api('/api/google/disconnect', { method: 'POST', body: {} }).then(function (res) {
+        updateGoogleStatusState(res.google || {});
+        toast('已断开 Google 授权', 'ok');
+      }).catch(function (err) { toast(err.message, 'err'); });
+    });
+    return;
+  }
   if (target.closest('[data-act="port-check"]')) {
     runPortCheck(Number(toolEl('portInput').value), toolEl('portResult'));
     return;

@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import blobstore  # noqa: E402
 import db  # noqa: E402
+import google_office  # noqa: E402
 import htmlsanitize  # noqa: E402
 import mailfetch  # noqa: E402
 import mailparser  # noqa: E402
@@ -35,7 +36,7 @@ import scheduler  # noqa: E402
 import security  # noqa: E402
 
 APP_NAME = u"肥牛邮箱"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.2.0"
 COOKIE_NAME = "fnmail_session"
 # HTTP 请求体上限。写信时附件以 base64 随 JSON 提交，体积约为原始大小的 4/3，
 # 因此该值必须留出余量：100 MB 附件 -> 约 133 MB，此处取 150 MB。
@@ -169,6 +170,20 @@ class AppContext(object):
                         continue
             except OSError:
                 pass
+        staged_root = google_office.staged_dir(self)
+        if os.path.isdir(staged_root):
+            try:
+                for fname in os.listdir(staged_root):
+                    fpath = os.path.join(staged_root, fname)
+                    if not os.path.isfile(fpath):
+                        continue
+                    try:
+                        if os.path.getmtime(fpath) < cutoff:
+                            os.remove(fpath)
+                    except OSError:
+                        continue
+            except OSError:
+                pass
 
     # --- 初始化 ---
     def _load_secret(self):
@@ -224,6 +239,12 @@ class AppContext(object):
 
     def check_media_ticket(self, ticket, message_id):
         return security.verify_media_ticket(self.secret, ticket or "", self.password_version, message_id)
+
+    def issue_action_ticket(self, purpose, target="", ttl=security.ACTION_TICKET_TTL):
+        return security.issue_action_ticket(self.secret, self.password_version, purpose, target=target, ttl=ttl)
+
+    def check_action_ticket(self, ticket, purpose, target=None):
+        return security.verify_action_ticket(self.secret, ticket or "", self.password_version, purpose, target=target)
 
     # --- 日志 ---
     def _maybe_rotate_logfile(self, max_bytes=10 * 1024 * 1024):
@@ -511,6 +532,7 @@ def build_bootstrap(ctx):
         "unread": repo.unread_summary(ctx),
         "groups": repo.list_groups(ctx),
         "providers": providers.PROVIDERS,
+        "google": google_office.public_status(ctx),
         "sync": states,
         "now": int(time.time()),
     }
@@ -1394,6 +1416,232 @@ def api_contact_group_delete(ctx, req, params):
 def api_logs(ctx, req, params):
     limit = req.int_param("limit", 200) or 200
     req.send_json({"logs": repo.list_logs(ctx, limit=min(1000, max(1, limit)))})
+
+
+# --------------------------------------------------------------------------- Google 在线 Office
+
+
+def _google_oauth_html(ok, message):
+    import html as _html
+
+    safe_msg = _html.escape(str(message or ""))
+    title = u"Google 授权成功" if ok else u"Google 授权失败"
+    color = "#16a34a" if ok else "#dc2626"
+    payload_json = json.dumps({"type": "fnmail-google-auth", "ok": bool(ok), "message": str(message or "")})
+    return (
+        u'<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>%s</title>'
+        u'<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;'
+        u'display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;'
+        u'background:#f5f7fb;color:#1f2937}.card{background:#fff;padding:28px 32px;border-radius:12px;'
+        u'box-shadow:0 8px 28px rgba(15,23,42,.08);max-width:440px;text-align:center}'
+        u'h2{margin:0 0 12px;color:%s}p{margin:0 0 18px;font-size:14px;line-height:1.6}'
+        u'button{border:0;background:#2563eb;color:#fff;padding:8px 18px;border-radius:8px;cursor:pointer}</style>'
+        u'</head><body><div class="card"><h2>%s</h2><p>%s</p>'
+        u'<button onclick="window.close()">关闭窗口</button></div>'
+        u'<script>try{if(window.opener){window.opener.postMessage(%s,window.location.origin);}}'
+        u'catch(e){}%s</script></body></html>'
+        % (
+            title,
+            color,
+            title,
+            safe_msg,
+            payload_json,
+            "setTimeout(function(){try{window.close();}catch(e){}},1200);" if ok else "",
+        )
+    ).encode("utf-8")
+
+
+@route("GET", r"/api/google/status")
+def api_google_status(ctx, req, params):
+    req.send_json({"google": google_office.public_status(ctx)})
+
+
+@route("POST", r"/api/google/config")
+def api_google_config(ctx, req, params):
+    payload = req.json()
+    try:
+        status = google_office.save_config(ctx, payload)
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "google", u"已更新 Google 在线 Office 配置")
+    req.send_json({"ok": True, "google": status})
+
+
+@route("POST", r"/api/google/disconnect")
+def api_google_disconnect(ctx, req, params):
+    status = google_office.disconnect(ctx)
+    ctx.log("info", "google", u"已断开 Google 账号授权")
+    req.send_json({"ok": True, "google": status})
+
+
+@route("POST", r"/api/google/oauth/device/start")
+def api_google_device_start(ctx, req, params):
+    try:
+        res = google_office.start_device_flow(ctx)
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("POST", r"/api/google/oauth/device/poll")
+def api_google_device_poll(ctx, req, params):
+    payload = req.json()
+    try:
+        res = google_office.poll_device_flow(ctx, payload.get("device_code") or "")
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    if res.get("status") == "authorized":
+        ctx.log("info", "google", u"Google 设备码授权成功：%s" % (res.get("google", {}).get("user_email") or ""))
+    req.send_json(res)
+
+
+@route("POST", r"/api/google/oauth/web/start")
+def api_google_web_start(ctx, req, params):
+    payload = req.json()
+    try:
+        res = google_office.build_web_auth_url(ctx, payload.get("redirect_uri") or "")
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("POST", r"/api/google/oauth/web/exchange")
+def api_google_web_exchange(ctx, req, params):
+    payload = req.json()
+    try:
+        status = google_office.exchange_auth_code(
+            ctx,
+            payload.get("code_or_url") or payload.get("code") or "",
+            redirect_uri=payload.get("redirect_uri") or "",
+            state=payload.get("state") or "",
+            verify_state=bool(payload.get("verify_state", True)),
+        )
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "google", u"Google 授权码绑定成功：%s" % (status.get("user_email") or ""))
+    req.send_json({"ok": True, "google": status})
+
+
+@route("GET", r"/api/google/oauth/callback", auth=False)
+def api_google_oauth_callback(ctx, req, params):
+    err = (req.param("error") or "").strip()
+    if err:
+        html_bytes = _google_oauth_html(False, u"Google 授权未完成：%s" % err)
+        req.handler.send_bytes(html_bytes, "text/html; charset=utf-8", 400)
+        return
+    code = (req.param("code") or "").strip()
+    state = (req.param("state") or "").strip()
+    proto = (req.handler.headers.get("X-Forwarded-Proto") or "http").split(",", 1)[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = "http"
+    host = (req.handler.headers.get("Host") or ("127.0.0.1:%d" % ctx.port)).strip()
+    redirect_uri = "%s://%s/api/google/oauth/callback" % (proto, host)
+    try:
+        status = google_office.exchange_auth_code(ctx, code, redirect_uri=redirect_uri, state=state, verify_state=True)
+    except google_office.GoogleOfficeError as exc:
+        req.handler.send_bytes(_google_oauth_html(False, exc.message), "text/html; charset=utf-8", 400)
+        return
+    email_label = status.get("user_email") or u"Google 账号"
+    ctx.log("info", "google", u"Google OAuth 回调授权成功：%s" % email_label)
+    req.handler.send_bytes(
+        _google_oauth_html(True, u"已成功绑定 %s，正在返回肥牛邮箱…" % email_label),
+        "text/html; charset=utf-8",
+        200,
+    )
+
+
+@route("POST", r"/api/messages/(?P<message_id>\d+)/parts/(?P<index>\d+)/google-open")
+def api_google_open_part(ctx, req, params):
+    payload = req.json() if req.body else {}
+    try:
+        res = google_office.open_or_create_session(
+            ctx,
+            int(params["message_id"]),
+            int(params["index"]),
+            force_new=bool(payload.get("force_new")),
+        )
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("GET", r"/api/google/sessions/(?P<session_id>\d+)")
+def api_google_session_get(ctx, req, params):
+    try:
+        res = google_office.get_session_detail(ctx, int(params["session_id"]), check_remote=(req.param("sync") == "1"))
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("GET", r"/api/google/sessions/(?P<session_id>\d+)/download", auth=False)
+def api_google_session_download(ctx, req, params):
+    sid = params["session_id"]
+    authed = bool(req.token and ctx.check_token(req.token))
+    if not authed:
+        gt = (req.param("_gt") or "").strip()
+        authed = bool(gt and ctx.check_action_ticket(gt, "google_dl", str(sid)))
+    if not authed:
+        raise ApiError(u"登录状态或下载票据已失效，请刷新页面重试", 401)
+    try:
+        raw, out_name, out_mime = google_office.export_session_file(
+            ctx,
+            int(sid),
+            export_ext=req.param("format") or "",
+            custom_filename=req.param("filename") or "",
+        )
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.handler.send_bytes(
+        raw,
+        out_mime,
+        extra_headers={
+            "Content-Disposition": content_disposition(out_name, inline=False),
+            "Content-Security-Policy": PART_SANDBOX_CSP,
+        },
+    )
+
+
+@route("POST", r"/api/google/sessions/(?P<session_id>\d+)/stage-mail")
+def api_google_session_stage_mail(ctx, req, params):
+    payload = req.json() if req.body else {}
+    try:
+        res = google_office.stage_session_for_mail(
+            ctx,
+            int(params["session_id"]),
+            export_ext=payload.get("format") or "",
+            custom_filename=payload.get("filename") or "",
+        )
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("POST", r"/api/google/sessions/(?P<session_id>\d+)/save-nas")
+def api_google_session_save_nas(ctx, req, params):
+    payload = req.json() if req.body else {}
+    try:
+        res = google_office.save_session_to_nas(
+            ctx,
+            int(params["session_id"]),
+            export_ext=payload.get("format") or "",
+            subfolder=payload.get("subfolder") or "",
+            custom_filename=payload.get("filename") or "",
+            overwrite=bool(payload.get("overwrite")),
+        )
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "google", u"已将 Google 在线编辑文档保存到 NAS：%s" % res.get("rel_path"))
+    req.send_json(res)
+
+
+@route("DELETE", r"/api/google/sessions/(?P<session_id>\d+)")
+def api_google_session_delete(ctx, req, params):
+    try:
+        res = google_office.delete_cloud_session(ctx, int(params["session_id"]))
+    except google_office.GoogleOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
 
 
 # --------------------------------------------------------------------------- HTTP
