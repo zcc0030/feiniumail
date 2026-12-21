@@ -3955,12 +3955,12 @@ function openGoogleSetupModal(onAuthorized) {
     '    <button type="button" data-gtab="web">方式二：浏览器跳转 / 粘贴回调授权（桌面或 Web 客户端）</button>' +
     '  </div>' +
     '  <div data-gpanel="device">' +
-    '    <div class="hint">适用于 Google Cloud「电视和输入受限设备」类型客户端：无需设置回调地址，用手机或电脑打开链接输入授权码即可完成绑定。</div>' +
+    '    <div class="hint">适用于 Google Cloud「电视和输入受限设备」类型客户端：无需设置回调地址，用手机或电脑打开链接输入授权码即可完成绑定。若 Google 授权确认页出现权限复选框，请务必勾选「Google 云端硬盘」后再点继续。</div>' +
     '    <div style="margin-top:8px"><button class="btn primary" data-gact="device-start">获取设备授权码</button></div>' +
     '    <div data-gset="deviceBox"></div>' +
     '  </div>' +
     '  <div data-gpanel="web" style="display:none">' +
-    '    <div class="hint">若创建的是「桌面应用 (Desktop app)」请点击下方「生成桌面授权链接」；若创建的是「Web 应用」，请先把 <code>' + esc(location.origin + '/api/google/oauth/callback') + '</code> 加入 Google Cloud 授权重定向 URI，再点「自动回调授权」。</div>' +
+    '    <div class="hint">若创建的是「桌面应用 (Desktop app)」请点击下方「生成桌面授权链接」；若创建的是「Web 应用」，请先把 <code>' + esc(location.origin + '/api/google/oauth/callback') + '</code> 加入 Google Cloud 授权重定向 URI，再点「自动回调授权」。若 Google 授权确认页出现权限复选框，请务必勾选「Google 云端硬盘」后再点继续。</div>' +
     '    <div class="field-row" style="margin-top:8px;flex-wrap:wrap;gap:8px">' +
     '      <button class="btn primary" data-gact="web-loopback" style="flex:0 0 auto">生成桌面授权链接（127.0.0.1 粘贴兑换）</button>' +
     '      <button class="btn" data-gact="web-auto" style="flex:0 0 auto">使用当前地址自动回调授权</button>' +

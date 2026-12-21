@@ -3,8 +3,8 @@
 
 设计说明：
 - 100% Python 3 标准库实现，零第三方依赖。
-- OAuth 2.0 作用域限定为非敏感最小权限 `drive.file openid email`，仅可访问
-  本应用上传创建的云端文档，不会触碰用户 Google Drive 中的其他私人文件。
+- OAuth 2.0 作用域严格限定为单一非敏感最小权限 `drive.file`，既避免 Google
+  混合作用域触发默认未勾选的细粒度复选框，也确保仅能访问本应用创建的文件。
 - 同时支持 Device Flow（TV / 受限设备客户端，无需回调地址，适配局域网 IP）
   与 Authorization Code Flow（Web 自动回调 / 桌面应用 http://127.0.0.1 粘贴链接）。
 - Client Secret、Access Token 与 Refresh Token 统一使用主密钥加密后存入 meta 表。
@@ -28,9 +28,10 @@ OAUTH_DEVICE_CODE_URL = "https://oauth2.googleapis.com/device/code"
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 OAUTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 OAUTH_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
+DRIVE_ABOUT_URL = "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)"
 DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3/files"
-GOOGLE_SCOPES = "https://www.googleapis.com/auth/drive.file openid email"
+GOOGLE_SCOPES = "https://www.googleapis.com/auth/drive.file"
 HTTP_TIMEOUT = 45
 
 CONFIG_META_KEY = "google_oauth_config"
@@ -459,12 +460,22 @@ def disconnect(ctx):
     return public_status(ctx)
 
 
+def _has_drive_scope(scope_text):
+    if not scope_text:
+        return True
+    parts = set(str(scope_text).split())
+    return bool(
+        "https://www.googleapis.com/auth/drive.file" in parts
+        or "https://www.googleapis.com/auth/drive" in parts
+    )
+
+
 def public_status(ctx):
     cfg = get_config(ctx)
     tok = _get_token_record(ctx)
     now = int(time.time())
     has_valid_access = bool(tok["access_token"] and tok["expires_at"] > now + 30)
-    authorized = bool(tok["refresh_token"] or has_valid_access)
+    authorized = bool((tok["refresh_token"] or has_valid_access) and _has_drive_scope(tok["scope"]))
     return {
         "configured": bool(cfg["client_id"]),
         "has_client_secret": bool(cfg["has_client_secret"]),
@@ -565,8 +576,13 @@ def _raise_http_error(status, raw, fallback=u"Google 接口调用失败"):
         )
     if status == 401:
         raise GoogleOfficeError(u"Google 登录状态已失效，请重新授权。", 401)
-    if status == 403 and ("insufficient" in lower_all or "permission" in lower_all):
-        raise GoogleOfficeError(u"Google 账号权限不足（需要 drive.file 权限），请断开后重新授权。", 403)
+    if status == 403 and ("insufficient authentication scopes" in lower_all or reason.lower() == "insufficientpermissions"):
+        raise GoogleOfficeError(
+            u"Google 账号尚未授予云端硬盘权限（drive.file）：请点击「断开授权」后重新授权，并在 Google 授权页务必勾选「查看、编辑、创建和删除您通过此应用使用的特定 Google 云端硬盘文件」后再点继续。",
+            403,
+        )
+    if status == 403 and reason.lower() == "insufficientfilepermissions":
+        raise GoogleOfficeError(u"当前 Google 账号对该云端文档无编辑权限，请点击「重新上传原附件」。", 403)
     if message:
         raise GoogleOfficeError(u"%s（HTTP %d：%s）" % (fallback, status, message[:240]), 502 if status >= 500 else 400)
     raise GoogleOfficeError(u"%s（HTTP %d）" % (fallback, status), 502 if status >= 500 else 400)
@@ -589,6 +605,21 @@ def _fetch_user_email(ctx, access_token):
         status, _, raw = _http_request(
             ctx,
             "GET",
+            DRIVE_ABOUT_URL,
+            headers={"Authorization": "Bearer " + access_token},
+            timeout=15,
+        )
+        if status == 200:
+            data = _decode_json_bytes(raw)
+            email = str((data.get("user") or {}).get("emailAddress") or "").strip()
+            if email:
+                return email
+    except Exception:
+        pass
+    try:
+        status, _, raw = _http_request(
+            ctx,
+            "GET",
             OAUTH_USERINFO_URL,
             headers={"Authorization": "Bearer " + access_token},
             timeout=15,
@@ -606,9 +637,15 @@ def _save_token_response(ctx, token_data, existing_refresh="", existing_email=""
     access_token = str(token_data.get("access_token") or "").strip()
     if not access_token:
         raise GoogleOfficeError(u"Google 未返回有效的 access_token", 502)
+    granted_scope = str(token_data.get("scope") or "").strip()
+    if granted_scope and not _has_drive_scope(granted_scope):
+        raise GoogleOfficeError(
+            u"Google 授权未包含云端硬盘权限（drive.file）。请在 Google 授权确认页面勾选「查看、编辑、创建和删除您通过此应用使用的特定 Google 云端硬盘文件」后再点继续。",
+            400,
+        )
     refresh_token = str(token_data.get("refresh_token") or "").strip() or existing_refresh
     expires_in = int(token_data.get("expires_in") or 3600)
-    scope = str(token_data.get("scope") or GOOGLE_SCOPES)
+    scope = granted_scope or GOOGLE_SCOPES
     user_email = existing_email or _fetch_user_email(ctx, access_token)
     _save_token_record(
         ctx,

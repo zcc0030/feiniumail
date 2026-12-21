@@ -1114,6 +1114,12 @@ class TestGoogleOfficeIntegration(unittest.TestCase):
                 }).encode("utf-8")
             if url == google_office.OAUTH_TOKEN_URL:
                 body_str = (data or b"").decode("utf-8")
+                if "code=no-drive-code" in body_str:
+                    return 200, {}, json.dumps({
+                        "access_token": "no-drive",
+                        "scope": "openid email",
+                        "expires_in": 3600,
+                    }).encode("utf-8")
                 if "device_code" in body_str:
                     poll_calls["n"] += 1
                     if poll_calls["n"] == 1:
@@ -1121,25 +1127,31 @@ class TestGoogleOfficeIntegration(unittest.TestCase):
                     return 200, {}, json.dumps({
                         "access_token": "acc-device-1",
                         "refresh_token": "ref-device-1",
+                        "scope": google_office.GOOGLE_SCOPES,
                         "expires_in": 3600,
                     }).encode("utf-8")
                 if "grant_type=authorization_code" in body_str:
                     return 200, {}, json.dumps({
                         "access_token": "acc-web-1",
                         "refresh_token": "ref-web-1",
+                        "scope": google_office.GOOGLE_SCOPES,
                         "expires_in": 3600,
                     }).encode("utf-8")
                 if "grant_type=refresh_token" in body_str:
                     self.assertIn("refresh_token=ref-web-1", body_str)
                     return 200, {}, json.dumps({
                         "access_token": "acc-refreshed-2",
+                        "scope": google_office.GOOGLE_SCOPES,
                         "expires_in": 3600,
                     }).encode("utf-8")
+            if url == google_office.DRIVE_ABOUT_URL:
+                return 200, {}, json.dumps({"user": {"emailAddress": "user@gmail.com"}}).encode("utf-8")
             if url == google_office.OAUTH_USERINFO_URL:
                 return 200, {}, json.dumps({"email": "user@gmail.com"}).encode("utf-8")
             raise AssertionError("Unexpected mock URL: %s %s" % (method, url))
 
         with mock.patch.object(google_office, "_http_request", side_effect=fake_http):
+            self.assertEqual(google_office.GOOGLE_SCOPES, "https://www.googleapis.com/auth/drive.file")
             st_d, _, d_info = self._req("POST", "/api/google/oauth/device/start", body={})
             self.assertEqual(st_d, 200)
             self.assertEqual(d_info["user_code"], "ABCD-EFGH")
@@ -1167,6 +1179,16 @@ class TestGoogleOfficeIntegration(unittest.TestCase):
                 body={"code_or_url": "http://127.0.0.1/?state=bad.sig&code=abc", "verify_state": True},
             )
             self.assertEqual(st_bad_state, 400)
+
+            # 缺失 drive.file 权限的令牌必须被拒绝并给出勾选提醒
+            pasted_no_drive = "http://127.0.0.1/?state=%s&code=no-drive-code" % urllib.parse.quote(state_val, safe="")
+            st_nd, _, nd_res = self._req(
+                "POST",
+                "/api/google/oauth/web/exchange",
+                body={"code_or_url": pasted_no_drive, "verify_state": True},
+            )
+            self.assertEqual(st_nd, 400)
+            self.assertIn("drive.file", nd_res.get("error", ""))
 
             # 粘贴完整回调 URL 兑换成功
             pasted = "http://127.0.0.1/?state=%s&code=good-auth-code" % urllib.parse.quote(state_val, safe="")
