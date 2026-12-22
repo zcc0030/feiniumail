@@ -60,6 +60,44 @@ function fmtSize(bytes) {
   return (bytes / 1024 / 1024).toFixed(2) + ' MB';
 }
 
+function fmtCompactSize(bytes) {
+  bytes = Number(bytes) || 0;
+  if (bytes < 1024) return bytes + 'B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0) + 'K';
+  return (bytes / 1024 / 1024).toFixed(1) + 'M';
+}
+
+function dateBucketLabel(ts) {
+  if (!ts) return '更早';
+  var d = new Date(ts * 1000);
+  var now = new Date();
+  var startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  var startDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  var diffDays = Math.round((startToday - startDay) / 86400000);
+  if (diffDays === 0) return '今天';
+  if (diffDays === 1) return '昨天';
+  if (diffDays > 1 && diffDays < 7) return '本周';
+  return '更早';
+}
+
+function fileBadgeFor(name) {
+  if (typeof window !== 'undefined' && window.FnmailPreview && typeof window.FnmailPreview.badgeForName === 'function') {
+    return window.FnmailPreview.badgeForName(name);
+  }
+  var text = String(name || '');
+  var dot = text.lastIndexOf('.');
+  var ext = dot < 0 ? '' : text.slice(dot + 1).toLowerCase();
+  if (/^(xls|xlsx|xlsm|xlsb|ods|csv|tsv)$/.test(ext)) return { cls: 'is-sheet', text: 'X' };
+  if (/^(doc|docx|docm|dot|dotx|rtf|odt)$/.test(ext)) return { cls: 'is-doc', text: 'W' };
+  if (/^(ppt|pptx|pptm|pot|potx|ppsx|odp)$/.test(ext)) return { cls: 'is-ppt', text: 'P' };
+  if (ext === 'pdf') return { cls: 'is-pdf', text: 'PDF' };
+  if (/^(png|jpg|jpeg|gif|bmp|webp|avif|svg|ico)$/.test(ext)) return { cls: 'is-image', text: 'IMG' };
+  if (/^(mp3|wav|ogg|flac|m4a|aac|mp4|webm|ogv|mov)$/.test(ext)) return { cls: 'is-media', text: 'AV' };
+  if (/^(txt|log|md|json|xml|yml|yaml|ini|csv|html|htm|py|js|css|sh)$/.test(ext)) return { cls: 'is-text', text: 'TXT' };
+  if (/^(zip|rar|7z|tar|gz)$/.test(ext)) return { cls: 'is-text', text: 'ZIP' };
+  return { cls: 'is-file', text: ext ? ext.slice(0, 4).toUpperCase() : 'FILE' };
+}
+
 function addrText(item) {
   if (!item) return '';
   if (typeof item === 'string') return item;
@@ -186,6 +224,7 @@ function handleUnauthorized(message, status) {
 
 function toast(message, kind) {
   var root = $('#toastRoot');
+  if (!root) return;
   var el = document.createElement('div');
   el.className = 'toast ' + (kind || '');
   el.textContent = message;
@@ -203,6 +242,7 @@ var modalStack = [];
 function openModal(html, options) {
   options = options || {};
   var root = $('#modalRoot');
+  if (!root) return null;
   var layer = document.createElement('div');
   layer.className = 'modal-layer';
   var wrapper = document.createElement('div');
@@ -236,8 +276,11 @@ function closeModal() {
     try { top.options.onClose(); } catch (e) { /* 关闭过程的异常不影响界面 */ }
   }
   if (!modalStack.length) {
-    $('#modalRoot').classList.add('hidden');
-    $('#modalRoot').innerHTML = '';
+    var mr = $('#modalRoot');
+    if (mr) {
+      mr.classList.add('hidden');
+      mr.innerHTML = '';
+    }
   }
 }
 
@@ -320,6 +363,67 @@ function renderTabBar() {
   }
 }
 
+function closeAllDropdowns() {
+  $$('.dd-wrap.is-open').forEach(function (node) {
+    node.classList.remove('is-open');
+  });
+}
+
+function renderHeaderStatus() {
+  var switchLabel = $('#accountSwitchLabel');
+  var switchMenu = $('#accountSwitchMenu');
+  var boot = state.boot;
+  var unread = (boot && boot.unread) || { total: 0, per_account: {} };
+  var accounts = (boot && boot.accounts) || [];
+
+  if (switchLabel) {
+    if (state.target.accountId !== null) {
+      var curAcc = accounts.filter(function (a) { return a.id === state.target.accountId; })[0];
+      if (curAcc) {
+        var cnt = (unread.per_account || {})[curAcc.id] || 0;
+        switchLabel.textContent = (curAcc.email || curAcc.name || '账号') + (cnt ? ' (' + cnt + ')' : '');
+      } else {
+        switchLabel.textContent = '聚合收件箱' + (unread.total ? ' (' + unread.total + ')' : '');
+      }
+    } else {
+      switchLabel.textContent = '聚合收件箱' + (unread.total ? ' (' + unread.total + ')' : '');
+    }
+  }
+  if (switchMenu) {
+    var html = '<button type="button" class="dd-item" data-switch-kind="inbox">' +
+      '<span>📬</span><span class="dd-label">聚合收件箱</span>' +
+      (unread.total ? '<span class="dd-count">' + unread.total + '</span>' : '') +
+      '</button>';
+    if (accounts.length) {
+      html += '<div class="dd-sep"></div>';
+      accounts.forEach(function (a) {
+        var ac = (unread.per_account || {})[a.id] || 0;
+        html += '<button type="button" class="dd-item" data-switch-account="' + a.id + '">' +
+          '<span>✉️</span><span class="dd-label" title="' + esc(a.email || a.name) + '">' + esc(a.email || a.name) + '</span>' +
+          (ac ? '<span class="dd-count">' + ac + '</span>' : '') +
+          '</button>';
+      });
+    }
+    html += '<div class="dd-sep"></div>' +
+      '<button type="button" class="dd-item" data-switch-act="accounts"><span>⚙️</span><span class="dd-label">账号设置</span></button>' +
+      '<button type="button" class="dd-item" data-switch-act="add-account"><span>＋</span><span class="dd-label">添加新邮箱账号</span></button>';
+    switchMenu.innerHTML = html;
+  }
+
+  var notifyBtn = $('#btnNotifyTop');
+  if (notifyBtn) {
+    notifyBtn.textContent = notifyOn() ? '🔔' : '🔕';
+    notifyBtn.title = notifyLabel();
+  }
+
+  var gsInput = $('#globalSearchInput');
+  var gsClear = $('#globalSearchClear');
+  if (gsInput && gsInput.value !== (state.query || '')) {
+    if (document.activeElement !== gsInput) gsInput.value = state.query || '';
+  }
+  if (gsClear) gsClear.classList.toggle('hidden', !(state.query || (gsInput && gsInput.value)));
+}
+
 function syncViewButtonsAndSidebar() {
   var current = getWorkTab(activeTabId);
   var v = (current && current.viewName) || '';
@@ -327,6 +431,12 @@ function syncViewButtonsAndSidebar() {
   $$('.view-btn').forEach(function (btn) {
     btn.classList.toggle('is-active', !!v && btn.dataset.view === v);
   });
+  var showMailSidebar = !current || current.id === 'mail' ||
+    !!(current.key && current.key.indexOf('mail-read:') === 0);
+  if (document.body && document.body.classList && typeof document.body.classList.toggle === 'function') {
+    document.body.classList.toggle('full-workspace', !showMailSidebar);
+  }
+  renderHeaderStatus();
   renderSidebar();
 }
 
@@ -335,7 +445,14 @@ function activateWorkTab(id) {
   if (!tab) return;
   activeTabId = id;
   workTabs.forEach(function (item) {
-    if (item.panel) item.panel.classList.toggle('is-active', item.id === id);
+    if (!item.panel) return;
+    var isAct = item.id === id;
+    item.panel.classList.toggle('is-active', isAct);
+    item.panel.hidden = !isAct;
+    if (item.panel.style) item.panel.style.display = isAct ? '' : 'none';
+    if (typeof item.panel.setAttribute === 'function') {
+      item.panel.setAttribute('aria-hidden', isAct ? 'false' : 'true');
+    }
   });
   syncViewButtonsAndSidebar();
   renderTabBar();
@@ -358,7 +475,12 @@ function openWorkTab(options) {
   var panelsRoot = $('#tabPanels');
   var panel = document.createElement('div');
   panel.className = 'tab-panel' + (options.cls ? ' ' + options.cls : '');
-  panel.setAttribute('data-tab-panel', id);
+  panel.hidden = true;
+  if (panel.style) panel.style.display = 'none';
+  if (typeof panel.setAttribute === 'function') {
+    panel.setAttribute('data-tab-panel', id);
+    panel.setAttribute('aria-hidden', 'true');
+  }
   panel.innerHTML = options.html || '';
   if (panelsRoot) panelsRoot.appendChild(panel);
 
@@ -557,9 +679,11 @@ function enterApp() {
     if (state.boot.accounts.length) {
       var first = state.boot.accounts[0];
       state.target = { accountId: first.id, kind: 'inbox', folderId: null };
+      openHomeTab({ background: true });
       openMailTab();
     } else {
       state.target = { accountId: null, kind: 'inbox', folderId: null };
+      openHomeTab({ background: true });
       setView('accounts');
       toast('还没有邮箱账号，请先添加一个账号', '');
     }
@@ -570,8 +694,10 @@ function enterApp() {
 function reload() {
   return api('/api/bootstrap').then(function (data) {
     applyBoot(data);
+    renderHeaderStatus();
     renderSidebar();
     renderTabBar();
+    refreshHomeTab({ quiet: true });
     return data;
   });
 }
@@ -614,9 +740,11 @@ function refreshMailbox(options) {
     var nextLatestId = Number((data && data.unread && data.unread.latest_id) || 0);
     applyBoot(data);
     if (!changed && !options.force) return;
+    renderHeaderStatus();
     renderSidebar();
     renderTabBar();
     if ($('#listBody')) loadMessages({ quiet: true });
+    refreshHomeTab({ quiet: true });
     if (prevLatestId !== null && nextLatestId > prevLatestId) {
       notifyNewMail(prevLatestId);
     }
@@ -730,6 +858,7 @@ function pollSync() {
 
 function setView(view) {
   closeSidebar();
+  if (view === 'home') { openHomeTab(); return; }
   if (view === 'mail') { openMailTab({ reloadList: false }); return; }
   if (view === 'contacts') { openContactsTab(); return; }
   if (view === 'accounts') { openAccountsTab(); return; }
@@ -741,71 +870,117 @@ function setView(view) {
 
 /* 手机上侧栏是抽屉形态（见 style.css 的 620px 断点）：默认收起，
    点标题栏的「☰」滑出，选完、点遮罩或点「收起目录」都能收回。 */
-function openSidebar() { document.body.classList.add('side-open'); }
-function closeSidebar() { document.body.classList.remove('side-open'); }
-function toggleSidebar() { document.body.classList.toggle('side-open'); }
+function openSidebar() { if (document.body && document.body.classList) document.body.classList.add('side-open'); }
+function closeSidebar() { if (document.body && document.body.classList) document.body.classList.remove('side-open'); }
+function toggleSidebar() { if (document.body && document.body.classList) document.body.classList.toggle('side-open'); }
 
 function renderSidebar() {
   var side = $('#sidebar');
   if (!side) return;
   if (!state.boot) { side.innerHTML = ''; return; }
   var inMailTab = activeTabId === 'mail';
-  var accounts = state.boot.accounts;
-  var html = '<div class="side-mobile-head">' +
-    '<button class="btn small" data-act="close-side">✕ 收起目录</button></div>';
-  html += '<div class="side-block">';
-  html += '<div class="side-title">全部账号</div>';
-  var unread = state.boot.unread || { per_account: {} };
-  html += sideItem({
-    active: inMailTab && state.target.accountId === null && state.target.kind === 'inbox',
-    icon: '📬', label: '聚合收件箱', count: unread.total || 0,
-    attrs: 'data-kind="inbox"'
-  });
-  if (!accounts.length) {
-    html += '<div class="hint" style="padding:6px 8px">尚未添加账号</div>';
-  }
-  accounts.forEach(function (account) {
-    var count = (unread.per_account || {})[account.id] || 0;
-    html += '<div class="side-item' + (inMailTab && state.target.accountId === account.id && state.target.folderId === null ? ' is-active' : '') + '"' +
-      ' data-account="' + account.id + '" data-kind="inbox">' +
-      '<span class="ico">✉️</span>' +
-      '<span class="label" title="' + esc(account.email || account.name) + '">' + esc(account.name || account.email) + '</span>' +
-      (count ? '<span class="badge">' + count + '</span>' : '<span class="count">' + esc(account.protocol.toUpperCase()) + '</span>') +
-      '</div>';
-  });
-  html += '</div>';
+  var accounts = state.boot.accounts || [];
+  var unread = state.boot.unread || { total: 0, per_account: {} };
 
-  // 即使关闭了邮件标签或正在写信/预览附件，侧栏也始终展示账号与文件夹，点击即可统一打开邮件全局浏览页。
+  var html = '<div class="side-mobile-head">' +
+    '<button type="button" class="btn small" data-act="close-side">✕ 收起目录</button></div>';
+
+  // 网易邮箱标志性顶栏双按钮：收信 | 写信
+  html += '<div class="side-hero">' +
+    '<button type="button" class="hero-action" data-act="hero-sync" title="收取邮件"><span class="hero-ico">📥</span><span>收 信</span></button>' +
+    '<button type="button" class="hero-action" data-act="hero-compose" title="新建邮件"><span class="hero-ico">✏️</span><span>写 信</span></button>' +
+    '</div>';
+
+  // 当前账号文件夹列表
   if (state.target.accountId !== null) {
     var folders = (state.boot.folders || []).filter(function (f) { return f.account_id === state.target.accountId; });
-    html += '<div class="side-block"><div class="side-title">文件夹</div>';
-    folders.forEach(function (folder) {
+    var stdOrder = { inbox: 0, drafts: 1, sent: 2, junk: 3, trash: 4, archive: 5 };
+    var stdFolders = folders.filter(function (f) { return f.kind !== 'custom'; })
+      .sort(function (a, b) {
+        var oa = stdOrder[a.kind] !== undefined ? stdOrder[a.kind] : 9;
+        var ob = stdOrder[b.kind] !== undefined ? stdOrder[b.kind] : 9;
+        return oa - ob;
+      });
+    var customFolders = folders.filter(function (f) { return f.kind === 'custom'; });
+
+    html += '<div class="side-block">';
+    var inboxInserted = false;
+    stdFolders.forEach(function (folder) {
+      var isFolderActive = inMailTab && state.target.folderId === folder.id && state.filter === 'all';
+      if (folder.kind === 'inbox' && inMailTab && state.target.folderId === null && state.target.kind === 'inbox' && state.filter === 'all') {
+        isFolderActive = true;
+      }
       html += sideItem({
-        active: inMailTab && state.target.folderId === folder.id,
+        active: isFolderActive,
         icon: FOLDER_ICONS[folder.kind] || '📁',
         label: folder.name,
         count: folder.unread ? folder.unread : '',
         attrs: 'data-folder="' + folder.id + '" data-account="' + folder.account_id + '"'
       });
+      if (folder.kind === 'inbox' && !inboxInserted) {
+        inboxInserted = true;
+        html += sideItem({
+          active: inMailTab && state.filter === 'starred',
+          icon: '⭐', label: '星标邮件', count: '',
+          attrs: 'data-vfilter="starred"'
+        });
+        html += sideItem({
+          active: inMailTab && state.filter === 'attach',
+          icon: '📎', label: '含附件邮件', count: '',
+          attrs: 'data-vfilter="attach"'
+        });
+      }
     });
-    html += '<div class="side-item" data-act="new-folder"><span class="ico">＋</span><span class="label">新建文件夹</span></div>';
     html += '</div>';
-  } else {
-    html += '<div class="side-block"><div class="side-title">文件夹</div>' +
-      '<div class="hint" style="padding:6px 8px">选择一个账号查看其文件夹</div></div>';
+
+    html += '<div class="side-block">' +
+      '<div class="side-sec-head"><span>自定义文件夹</span>' +
+      '<button type="button" class="side-sec-btn" data-act="new-folder" title="新建文件夹">＋</button></div>';
+    if (customFolders.length) {
+      customFolders.forEach(function (folder) {
+        html += sideItem({
+          active: inMailTab && state.target.folderId === folder.id,
+          icon: '📁',
+          label: folder.name,
+          count: folder.unread ? folder.unread : '',
+          attrs: 'data-folder="' + folder.id + '" data-account="' + folder.account_id + '"'
+        });
+      });
+    } else {
+      html += '<div class="hint" style="padding:3px 10px">点击右侧 ＋ 创建</div>';
+    }
+    html += '</div>';
   }
 
-  html += '<div class="side-foot">' +
-    '<button class="btn small" data-act="add-account">新建账号</button>' +
-    '<button class="btn small" data-act="goto-contacts">通讯录</button>' +
-    '<button class="btn small" data-act="goto-tools">端口检测</button>' +
-    '<button class="btn small" data-act="notify-toggle">' + esc(notifyLabel()) + '</button>' +
-    '</div>';
+  // 邮箱账号统一入口（关闭邮件标签后点任意账号均可重新打开收件箱）
+  html += '<div class="side-block">' +
+    '<div class="side-sec-head"><span>邮箱账号</span>' +
+    '<button type="button" class="side-sec-btn" data-act="add-account" title="新增邮箱账号">＋</button></div>';
+  html += sideItem({
+    active: inMailTab && state.target.accountId === null && state.target.kind === 'inbox' && state.filter === 'all',
+    icon: '📬', label: '聚合收件箱', count: unread.total || '',
+    attrs: 'data-kind="inbox"'
+  });
+  if (!accounts.length) {
+    html += '<div class="hint" style="padding:4px 10px">尚未添加账号</div>';
+  }
+  accounts.forEach(function (account) {
+    var count = (unread.per_account || {})[account.id] || 0;
+    var active = inMailTab && state.target.accountId === account.id && state.target.folderId === null && state.filter === 'all';
+    html += '<button type="button" class="side-item' + (active ? ' is-active' : '') + '"' +
+      ' data-account="' + account.id + '" data-kind="inbox">' +
+      '<span class="ico">✉️</span>' +
+      '<span class="label" title="' + esc(account.email || account.name) + '">' + esc(account.name || account.email) + '</span>' +
+      (count ? '<span class="badge">' + count + '</span>' : '') +
+      '</button>';
+  });
+  html += '</div>';
+
   side.innerHTML = html;
 }
 
 function sideItem(opt) {
-  return '<button class="side-item' + (opt.active ? ' is-active' : '') + '" ' + (opt.attrs || '') + '>' +
+  return '<button type="button" class="side-item' + (opt.active ? ' is-active' : '') + '" ' + (opt.attrs || '') + '>' +
     '<span class="ico">' + opt.icon + '</span>' +
     '<span class="label">' + esc(opt.label) + '</span>' +
     (opt.count ? '<span class="count">' + esc(opt.count) + '</span>' : '') +
@@ -815,32 +990,49 @@ function sideItem(opt) {
 function switchToMailFolder() {
   closeSidebar();
   openMailTab({ reloadList: true });
+  renderHeaderStatus();
   renderSidebar();
 }
 
 function onSidebarClick(event) {
-  var item = event.target.closest('[data-folder],[data-account],[data-act],[data-kind]');
+  var item = event.target.closest('[data-folder],[data-account],[data-act],[data-kind],[data-vfilter]');
   if (!item) return;
   if (item.dataset.act === 'close-side') { closeSidebar(); return; }
+  if (item.dataset.act === 'hero-sync') {
+    closeSidebar();
+    syncCurrent();
+    setTimeout(function () { reload().then(refreshAccountsTab).catch(function () { }); }, 1200);
+    return;
+  }
+  if (item.dataset.act === 'hero-compose') { closeSidebar(); openCompose({}); return; }
   if (item.dataset.act === 'new-folder') { promptNewFolder(); return; }
   if (item.dataset.act === 'add-account') { closeSidebar(); openAccountModal(null); return; }
-  if (item.dataset.act === 'goto-contacts') { setView('contacts'); return; }
-  if (item.dataset.act === 'goto-tools') { setView('tools'); return; }
-  if (item.dataset.act === 'notify-toggle') { toggleNotify(); return; }
+  if (item.dataset.vfilter) {
+    state.filter = item.dataset.vfilter;
+    state.target.folderId = null;
+    state.target.kind = 'inbox';
+    state.page = 1;
+    state.selection = {};
+    switchToMailFolder();
+    return;
+  }
   if (item.dataset.folder) {
     state.target = { accountId: Number(item.dataset.account), folderId: Number(item.dataset.folder), kind: null };
+    state.filter = 'all';
     state.page = 1; state.selection = {};
     switchToMailFolder();
     return;
   }
   if (item.dataset.account) {
     state.target = { accountId: Number(item.dataset.account), folderId: null, kind: item.dataset.kind || 'inbox' };
+    state.filter = 'all';
     state.page = 1; state.selection = {};
     switchToMailFolder();
     return;
   }
   if (item.dataset.kind) {
     state.target = { accountId: null, folderId: null, kind: item.dataset.kind };
+    state.filter = 'all';
     state.page = 1; state.selection = {};
     switchToMailFolder();
   }
@@ -881,6 +1073,7 @@ function notifyLabel() {
 function toggleNotify() {
   if (localStorage.getItem(NOTIFY_KEY) === '1') {
     localStorage.setItem(NOTIFY_KEY, '0');
+    renderHeaderStatus();
     renderSidebar();
     toast('已关闭系统通知（页面内的新邮件提醒仍然有效）', '');
     return;
@@ -896,11 +1089,12 @@ function toggleNotify() {
   Notification.requestPermission().then(function (permission) {
     if (permission !== 'granted') {
       toast(notifyInIframe()
-        ? '飞牛桌面窗口里浏览器不允许网页申请通知权限：请点标题栏的「独立打开」，在独立窗口中开启；页面内的新邮件提醒不受影响'
+        ? '飞牛桌面窗口里浏览器不允许网页申请通知权限：请点标题栏的「独立窗口」，在独立窗口中开启；页面内的新邮件提醒不受影响'
         : '浏览器未允许通知：请在地址栏的站点设置里允许通知后重试', 'err');
       return;
     }
     localStorage.setItem(NOTIFY_KEY, '1');
+    renderHeaderStatus();
     renderSidebar();
     toast('已开启系统通知', 'ok');
     try { new Notification('肥牛邮箱', { body: '新邮件通知已开启', icon: '/images/icon_64.png' }); } catch (e) { }
@@ -988,6 +1182,217 @@ function notifyNewMail(sinceId) {
     .catch(function () { });
 }
 
+/* ===================================================================== 首页 / 总结界面 */
+
+function greetingText() {
+  var h = new Date().getHours();
+  if (h < 6) return '夜深了';
+  if (h < 12) return '早上好';
+  if (h < 14) return '中午好';
+  if (h < 18) return '下午好';
+  return '晚上好';
+}
+
+function buildHomeHtml() {
+  var boot = state.boot || {};
+  var accounts = boot.accounts || [];
+  var folders = boot.folders || [];
+  var unread = boot.unread || { total: 0, per_account: {} };
+  var google = boot.google || {};
+  var totalArchived = folders.reduce(function (sum, f) { return sum + (Number(f.total) || 0); }, 0);
+  var inboxUnread = Number(unread.total) || 0;
+  var errAccounts = accounts.filter(function (a) { return a.last_sync_status === 'error'; }).length;
+  var syncMap = boot.sync || {};
+  var mailboxDir = (boot.app && boot.app.mailbox_dir) || 'fnmail/mailbox';
+
+  var gVal = google.authorized ? '已连接' : (google.configured ? '待授权' : '未配置');
+  var gCls = google.authorized ? 'ok' : (google.configured ? 'warn' : '');
+  var gHint = google.authorized
+    ? (google.user_email || 'Google Drive 云端编辑就绪')
+    : '点击前往系统工具配置授权';
+
+  var subText = accounts.length
+    ? (inboxUnread > 0
+      ? '当前共有 ' + inboxUnread + ' 封未读邮件，本地已安全归档 ' + totalArchived + ' 封邮件。'
+      : '全部邮件均已阅，本地已安全归档 ' + totalArchived + ' 封邮件。')
+    : '尚未接入任何邮箱账号，请先添加 POP3 / IMAP 账号开始收发信。';
+
+  var accHtml = accounts.length ? accounts.map(function (a) {
+    var sync = syncMap[String(a.id)] || {};
+    var cnt = (unread.per_account || {})[a.id] || 0;
+    var badge = sync.running
+      ? '<span class="tag">收信中…</span>'
+      : (a.last_sync_status === 'error'
+        ? '<span class="tag danger">同步异常</span>'
+        : (a.last_sync ? '<span class="tag ok">正常 · ' + esc(fmtDate(a.last_sync)) + '</span>' : '<span class="tag gray">未收取</span>'));
+    return '<div class="home-acc-row">' +
+      '<div class="home-acc-main">' +
+      '  <div class="home-acc-name"><span>' + esc(a.name || a.email) + '</span>' + badge +
+      (cnt ? '<span class="badge">' + cnt + '</span>' : '') + '</div>' +
+      '  <div class="home-acc-sub">' + esc(a.email || '') + ' · ' + esc((a.protocol || '').toUpperCase()) +
+      (a.last_error ? ' · 错误：' + esc(a.last_error) : (a.last_sync_message ? ' · ' + esc(a.last_sync_message) : '')) + '</div>' +
+      '</div>' +
+      '<button type="button" class="btn small" data-home-open-acc="' + a.id + '">进入</button>' +
+      '<button type="button" class="btn small" data-home-sync-acc="' + a.id + '">收信</button>' +
+      '</div>';
+  }).join('') : '<div class="empty" style="padding:28px 16px">还没有邮箱账号<div style="margin-top:10px"><button type="button" class="btn small primary" data-home-act="accounts">立即添加</button></div></div>';
+
+  return '<div class="home-dashboard">' +
+    '<div class="home-hero">' +
+    '  <div>' +
+    '    <h2 class="home-hero-title">' + greetingText() + '，欢迎使用肥牛邮箱</h2>' +
+    '    <p class="home-hero-sub">' + esc(subText) + '</p>' +
+    '  </div>' +
+    '  <div class="home-hero-actions">' +
+    '    <button type="button" class="btn primary" data-home-act="compose">✏️ 写邮件</button>' +
+    '    <button type="button" class="btn netease-outline" data-home-act="sync-all">📥 立即收信</button>' +
+    '    <button type="button" class="btn" data-home-act="contacts">📒 通讯录</button>' +
+    '    <button type="button" class="btn" data-home-act="accounts">⚙️ 账号设置</button>' +
+    '  </div>' +
+    '</div>' +
+
+    '<div class="home-stats">' +
+    '  <button type="button" class="home-stat-card" data-home-act="open-unread">' +
+    '    <span class="home-stat-label">未读邮件</span>' +
+    '    <span class="home-stat-val' + (inboxUnread > 0 ? ' accent' : '') + '">' + inboxUnread + '</span>' +
+    '    <span class="home-stat-hint">点击查看全部未读来信</span>' +
+    '  </button>' +
+    '  <button type="button" class="home-stat-card" data-home-act="open-mail">' +
+    '    <span class="home-stat-label">本地归档总数</span>' +
+    '    <span class="home-stat-val">' + totalArchived + '</span>' +
+    '    <span class="home-stat-hint">原始 .eml 均存于 NAS 本地</span>' +
+    '  </button>' +
+    '  <button type="button" class="home-stat-card" data-home-act="accounts">' +
+    '    <span class="home-stat-label">接入邮箱账号</span>' +
+    '    <span class="home-stat-val' + (errAccounts ? ' warn' : ' ok') + '">' + accounts.length + '</span>' +
+    '    <span class="home-stat-hint">' + (errAccounts ? errAccounts + ' 个账号最近同步异常' : '全部账号同步状态正常') + '</span>' +
+    '  </button>' +
+    '  <button type="button" class="home-stat-card" data-home-act="tools">' +
+    '    <span class="home-stat-label">Google 在线 Office</span>' +
+    '    <span class="home-stat-val ' + gCls + '" style="font-size:20px;padding-top:3px">' + esc(gVal) + '</span>' +
+    '    <span class="home-stat-hint">' + esc(gHint) + '</span>' +
+    '  </button>' +
+    '</div>' +
+
+    '<div class="home-grid">' +
+    '  <div class="home-card">' +
+    '    <div class="home-card-head"><h3>📬 最新未读与近期来信</h3><button type="button" class="link-btn" data-home-act="open-mail">查看全部 »</button></div>' +
+    '    <div data-home-el="recent"><div class="empty" style="padding:28px 16px">正在加载近期邮件…</div></div>' +
+    '  </div>' +
+    '  <div class="home-card">' +
+    '    <div class="home-card-head"><h3>⚙️ 邮箱账号同步状态</h3><button type="button" class="link-btn" data-home-act="accounts">管理账号 »</button></div>' +
+    '    <div>' + accHtml + '</div>' +
+    '    <div class="home-storage-note">本地归档目录：<code>' + esc(mailboxDir) + '</code></div>' +
+    '  </div>' +
+    '</div>' +
+    '</div>';
+}
+
+function loadHomeRecent(panel) {
+  var box = $('[data-home-el="recent"]', panel);
+  if (!box) return;
+  if (!state.boot || !(state.boot.accounts || []).length) {
+    box.innerHTML = '<div class="empty" style="padding:28px 16px">添加邮箱账号后将在此展示最新来信</div>';
+    return;
+  }
+  api('/api/messages', { params: { kind: 'inbox', page: 1, size: 8 } }).then(function (data) {
+    var items = (data && data.items) || [];
+    if (!items.length) {
+      box.innerHTML = '<div class="empty" style="padding:28px 16px">收件箱暂无邮件</div>';
+      return;
+    }
+    box.innerHTML = items.map(function (m) {
+      return '<div class="home-mail-row' + (m.is_read ? '' : ' unread') + '" data-home-msg="' + m.id + '" data-subj="' + esc(m.subject || '') + '">' +
+        '<span class="' + (m.is_read ? 'dot-read' : 'dot-unread') + '"></span>' +
+        '<span class="hm-from" title="' + esc(m.from_name || m.from_addr || '') + '">' + esc(m.from_name || m.from_addr || '(未知)') + '</span>' +
+        '<span class="hm-subj" title="' + esc(m.subject || '') + '">' + esc(m.subject || '(无主题)') + '</span>' +
+        '<span class="hm-date">' + esc(fmtDate(m.date_ts)) + '</span>' +
+        '</div>';
+    }).join('');
+  }).catch(function (err) {
+    box.innerHTML = '<div class="empty" style="padding:24px 16px">加载失败：' + esc(err.message) + '</div>';
+  });
+}
+
+function refreshHomeTab(opts) {
+  var tab = findWorkTabByKey('view:home');
+  if (!tab || !tab.panel) return;
+  if (opts && opts.quiet && activeTabId !== tab.id) return;
+  tab.panel.innerHTML = buildHomeHtml();
+  loadHomeRecent(tab.panel);
+}
+
+function openHomeTab(opts) {
+  opts = opts || {};
+  var opened = openWorkTab({
+    key: 'view:home',
+    viewName: 'home',
+    icon: '🏠',
+    title: '首页',
+    cls: 'home-tab',
+    background: !!opts.background,
+    html: buildHomeHtml(),
+    onActivate: function (panel) {
+      panel.innerHTML = buildHomeHtml();
+      loadHomeRecent(panel);
+    },
+    onMount: function (panel) {
+      panel.addEventListener('click', function (event) {
+        var msgRow = event.target.closest('[data-home-msg]');
+        if (msgRow) {
+          openMessageInTab(Number(msgRow.dataset.homeMsg), msgRow.dataset.subj || '');
+          return;
+        }
+        var openAcc = event.target.closest('[data-home-open-acc]');
+        if (openAcc) {
+          state.target = { accountId: Number(openAcc.dataset.homeOpenAcc), folderId: null, kind: 'inbox' };
+          state.filter = 'all'; state.page = 1; state.selection = {};
+          switchToMailFolder();
+          return;
+        }
+        var syncAcc = event.target.closest('[data-home-sync-acc]');
+        if (syncAcc) {
+          var aid = Number(syncAcc.dataset.homeSyncAcc);
+          api('/api/accounts/' + aid + '/sync', { method: 'POST' }).then(function () {
+            toast('已开始收信', 'ok');
+            setTimeout(pollSync, 700);
+          }).catch(function (err) { toast(err.message, 'err'); });
+          return;
+        }
+        var actBtn = event.target.closest('[data-home-act]');
+        if (!actBtn) return;
+        var act = actBtn.dataset.homeAct;
+        if (act === 'compose') { openCompose({}); return; }
+        if (act === 'contacts') { openContactsTab(); return; }
+        if (act === 'accounts') { openAccountsTab(); return; }
+        if (act === 'tools') { openToolsTab(); return; }
+        if (act === 'open-mail') {
+          state.filter = 'all';
+          openMailTab({ reloadList: true });
+          return;
+        }
+        if (act === 'open-unread') {
+          state.target.folderId = null;
+          state.target.kind = 'inbox';
+          state.filter = 'unread';
+          state.page = 1;
+          switchToMailFolder();
+          return;
+        }
+        if (act === 'sync-all') {
+          var ids = ((state.boot && state.boot.accounts) || []).map(function (a) { return a.id; });
+          if (!ids.length) { toast('请先添加邮箱账号', 'err'); return; }
+          Promise.all(ids.map(function (id) { return api('/api/accounts/' + id + '/sync', { method: 'POST' }); }))
+            .then(function () { toast('已开始收取全部账号', 'ok'); setTimeout(pollSync, 800); })
+            .catch(function (err) { toast(err.message, 'err'); });
+        }
+      });
+      loadHomeRecent(panel);
+    }
+  });
+  return opened;
+}
+
 /* ===================================================================== 邮件全局浏览标签页 */
 
 function openMailTab(opts) {
@@ -997,7 +1402,7 @@ function openMailTab(opts) {
     key: 'view:mail',
     viewName: 'mail',
     icon: '📬',
-    title: '邮件',
+    title: '收件箱',
     cls: 'mail-list-tab',
     html: '<section class="pane-list" id="listPane"></section>',
     onMount: function (panel) {
@@ -1012,12 +1417,6 @@ function openMailTab(opts) {
           event.preventDefault();
           var subjEl = $('.msg-subject', row);
           openMessageInTab(Number(row.dataset.id), subjEl ? subjEl.textContent : '', { background: true });
-        });
-        listPane.addEventListener('keydown', function (event) {
-          if (event.key === 'Enter' && event.target.id === 'searchInput') {
-            event.preventDefault();
-            doSearch();
-          }
         });
       }
       renderMail();
@@ -1036,38 +1435,96 @@ function renderMail() {
   var scopeName = currentFolderName();
   var mailTab = getWorkTab('mail');
   if (mailTab) {
-    mailTab.tooltip = scopeName ? ('邮件 · ' + scopeName) : '邮件';
+    mailTab.title = curFolder ? curFolder.name : (state.target.accountId === null ? '聚合收件箱' : '收件箱');
+    mailTab.tooltip = scopeName ? ('邮件 · ' + scopeName) : '收件箱';
     renderTabBar();
   }
+  var isTrash = !!(curFolder && curFolder.kind === 'trash');
   var folderActions = '';
   if (curFolder && curFolder.kind === 'custom') {
-    folderActions = '  <button class="btn small" data-act="rename-folder">重命名</button>' +
-      '  <button class="btn small danger" data-act="delete-folder">删除文件夹</button>';
+    folderActions = '  <button type="button" class="btn small" data-act="rename-folder">重命名</button>' +
+      '  <button type="button" class="btn small danger" data-act="delete-folder">删除文件夹</button>';
   } else if (curFolder && (curFolder.kind === 'trash' || curFolder.kind === 'junk')) {
-    folderActions = '  <button class="btn small danger" data-act="empty-folder">清空' + esc(curFolder.name) + '</button>';
+    folderActions = '  <button type="button" class="btn small danger" data-act="empty-folder">清空</button>';
   }
+
   var html = '' +
-    '<div class="list-toolbar">' +
-    (scopeName ? '  <span class="mail-scope-pill" title="当前浏览范围：' + esc(scopeName) + '">' + esc(scopeName) + '</span>' : '') +
+    '<div class="mail-toolbar">' +
+    '  <div class="dd-wrap">' +
+    '    <div class="select-all-pill">' +
+    '      <input type="checkbox" id="chkSelectAll" data-act="toggle-select-all" title="全选 / 取消全选">' +
+    '      <button type="button" class="select-all-caret" data-dd-toggle="1" title="更多选择方式">▾</button>' +
+    '    </div>' +
+    '    <div class="dd-menu">' +
+    '      <button type="button" class="dd-item" data-sel="all">全选本页</button>' +
+    '      <button type="button" class="dd-item" data-sel="unread">选择未读</button>' +
+    '      <button type="button" class="dd-item" data-sel="starred">选择星标</button>' +
+    '      <div class="dd-sep"></div>' +
+    '      <button type="button" class="dd-item" data-sel="none">取消选择</button>' +
+    '    </div>' +
+    '  </div>' +
+    '  <button type="button" class="btn small" data-batch="delete">' + (isTrash ? '彻底删除' : '删除') + '</button>' +
+    '  <div class="dd-wrap">' +
+    '    <button type="button" class="btn small" data-dd-toggle="1">标记为 <span class="dd-caret">▾</span></button>' +
+    '    <div class="dd-menu">' +
+    '      <button type="button" class="dd-item" data-batch="read">已读邮件</button>' +
+    '      <button type="button" class="dd-item" data-batch="unread">未读邮件</button>' +
+    '      <div class="dd-sep"></div>' +
+    '      <button type="button" class="dd-item" data-batch="star">加星标</button>' +
+    '      <button type="button" class="dd-item" data-batch="unstar">取消星标</button>' +
+    '      <div class="dd-sep"></div>' +
+    '      <button type="button" class="dd-item" data-act="mark-page-read">本页全部标为已读</button>' +
+    '    </div>' +
+    '  </div>' +
+    '  <button type="button" class="btn small" data-batch="move">移动到…</button>' +
+    '  <button type="button" class="btn small" data-act="refresh-list" title="刷新列表">刷新</button>' +
+    folderActions +
+    '  <div class="spacer"></div>' +
     '  <div class="seg" id="filterSeg">' +
     ['all:全部', 'unread:未读', 'starred:星标', 'attach:附件'].map(function (item) {
       var parts = item.split(':');
-      return '<button data-filter="' + parts[0] + '"' + (state.filter === parts[0] ? ' class="is-active"' : '') + '>' + parts[1] + '</button>';
+      return '<button type="button" data-filter="' + parts[0] + '"' + (state.filter === parts[0] ? ' class="is-active"' : '') + '>' + parts[1] + '</button>';
     }).join('') +
     '  </div>' +
-    '  <input class="search" id="searchInput" type="search" placeholder="搜索发件人、收件人、主题、正文或附件名" value="' + esc(state.query) + '">' +
-    '  <button class="btn small" data-act="do-search">搜索</button>' +
-    '  <div class="spacer"></div>' +
-    folderActions +
-    '  <button class="btn small" data-act="sync-current">收取此账号</button>' +
-    '  <button class="btn small" data-act="refresh-list">刷新</button>' +
-    '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+    '  <div class="mail-pager" id="pager"></div>' +
     '</div>' +
-    '<div id="batchBar"></div>' +
-    '<div class="list-body" id="listBody"></div>' +
-    '<div class="pager" id="pager"></div>';
+    '<div class="mail-subbar" id="mailSubbar"></div>' +
+    '<div class="list-body" id="listBody"></div>';
   pane.innerHTML = html;
+  renderHeaderStatus();
+  renderMailSubbar();
   loadMessages();
+}
+
+function renderMailSubbar() {
+  var bar = $('#mailSubbar');
+  if (!bar) return;
+  var scopeName = currentFolderName() || '收件箱';
+  var data = state.list;
+  var total = data ? (Number(data.total) || 0) : 0;
+  var pageUnread = (data && data.items ? data.items.filter(function (m) { return !m.is_read; }).length : 0);
+  var selIds = selectedIds();
+
+  var html = '<span class="sub-scope">' + esc(scopeName) + '</span>' +
+    '<span class="muted">共 ' + total + ' 封' + (pageUnread ? ' · 本页未读 ' + pageUnread + ' 封' : '') + '</span>';
+  if (pageUnread > 0) {
+    html += '<button type="button" class="link-btn" data-act="mark-page-read">全部设为已读</button>';
+  }
+  if (state.query) {
+    html += '<span class="sub-chip">🔍 “' + esc(state.query) + '” <button type="button" data-act="clear-search" title="清除搜索">×</button></span>';
+  }
+  if (selIds.length) {
+    html += '<span class="sub-chip">已选 ' + selIds.length + ' 封 <button type="button" data-batch="clear" title="取消选择">×</button></span>';
+  }
+  bar.innerHTML = html;
+
+  var chkAll = $('#chkSelectAll');
+  if (chkAll && data && data.items) {
+    var totalRows = data.items.length;
+    var checkedRows = data.items.filter(function (m) { return !!state.selection[m.id]; }).length;
+    chkAll.checked = totalRows > 0 && checkedRows === totalRows;
+    chkAll.indeterminate = checkedRows > 0 && checkedRows < totalRows;
+  }
 }
 
 function currentFolderRow() {
@@ -1088,8 +1545,6 @@ function loadMessages(options) {
   options = options || {};
   var body = $('#listBody');
   if (!body) return;
-  // quiet 用于后台自动刷新：不显示「正在加载…」，也不让列表弹回顶部，
-  // 免得打断正在翻阅旧邮件的用户。
   var scrollTop = body.scrollTop;
   if (!options.quiet) body.innerHTML = '<div class="empty">正在加载…</div>';
   var params = {
@@ -1108,7 +1563,7 @@ function loadMessages(options) {
     renderMessageList();
     if (options.quiet) body.scrollTop = scrollTop;
   }).catch(function (err) {
-    if (options.quiet) return;  // 自动刷新失败时保留原列表，不把用户已经看到的内容换成错误提示
+    if (options.quiet) return;
     body.innerHTML = '<div class="empty">加载失败：' + esc(err.message) + '</div>';
   });
 }
@@ -1122,33 +1577,51 @@ function renderMessageList() {
     body.innerHTML = '<div class="empty"><div class="big">没有邮件</div>' +
       '<div>' + esc(currentFolderName()) + ' 中暂时没有符合条件的邮件</div></div>';
     renderPager();
-    renderBatchBar();
+    renderMailSubbar();
     return;
   }
-  body.innerHTML = data.items.map(function (item) {
-    var checked = state.selection[item.id] ? ' checked' : '';
-    return '<div class="msg-row' + (item.is_read ? '' : ' unread') + '" data-id="' + item.id + '">' +
-      '<input type="checkbox" data-check="' + item.id + '"' + checked + '>' +
-      (item.is_read ? '<span style="width:7px;flex:none"></span>' : '<span class="dot"></span>') +
-      '<button class="star-btn' + (item.is_starred ? ' on' : '') + '" data-star="' + item.id + '" title="星标">' + (item.is_starred ? '★' : '☆') + '</button>' +
-      '<div class="msg-main">' +
-      '  <div class="msg-line1">' +
-      '    <span class="msg-from">' + esc(item.from_name || item.from_addr || '(未知发件人)') + '</span>' +
-      '    <span class="msg-subject">' + esc(item.subject || '(无主题)') + '</span>' +
-      '    <span class="msg-date">' + esc(fmtDate(item.date_ts)) + '</span>' +
-      '  </div>' +
-      '  <div class="msg-preview">' + esc(item.body_preview || '') + '</div>' +
-      '  <div class="msg-flags">' +
-      '    <span class="tag gray">' + esc(item.folder_name || '') + '</span>' +
-      (item.has_attach ? '<span>📎 附件</span>' : '') +
-      (item.is_draft ? '<span class="tag warn">草稿</span>' : '') +
-      '    <span>' + esc(fmtSize(item.size)) + '</span>' +
-      '  </div>' +
-      '</div></div>';
-  }).join('');
+
+  var groups = [];
+  var groupMap = {};
+  data.items.forEach(function (item) {
+    var bucket = dateBucketLabel(item.date_ts);
+    if (!groupMap[bucket]) {
+      groupMap[bucket] = { label: bucket, items: [] };
+      groups.push(groupMap[bucket]);
+    }
+    groupMap[bucket].items.push(item);
+  });
+
+  var html = '';
+  groups.forEach(function (g) {
+    html += '<div class="msg-group-head">' + esc(g.label) + '<span>(' + g.items.length + '封)</span></div>';
+    html += g.items.map(function (item) {
+      var checked = !!state.selection[item.id];
+      var preview = String(item.body_preview || '').trim();
+      var fromText = item.from_name || item.from_addr || '(未知发件人)';
+      var showFolderTag = state.target.accountId === null && item.folder_name;
+      return '<div class="msg-row' + (item.is_read ? '' : ' unread') + (checked ? ' is-selected' : '') + '" data-id="' + item.id + '">' +
+        '<input type="checkbox" data-check="' + item.id + '"' + (checked ? ' checked' : '') + '>' +
+        '<span class="msg-env" title="' + (item.is_read ? '已读' : '未读') + '">' + (item.is_read ? '📭' : '✉️') + '</span>' +
+        '<span class="msg-from" title="' + esc(item.from_addr || fromText) + '">' + esc(fromText) + '</span>' +
+        '<button type="button" class="star-btn' + (item.is_starred ? ' on' : '') + '" data-star="' + item.id + '" title="星标">' + (item.is_starred ? '★' : '☆') + '</button>' +
+        '<span class="msg-content">' +
+        (item.is_draft ? '<span class="tag warn">草稿</span>' : '') +
+        (showFolderTag ? '<span class="tag gray">' + esc(item.folder_name) + '</span>' : '') +
+        '  <span class="msg-subject" title="' + esc(item.subject || '(无主题)') + '">' + esc(item.subject || '(无主题)') + '</span>' +
+        (preview ? '  <span class="msg-inline-preview">— ' + esc(preview) + '</span>' : '') +
+        '</span>' +
+        '<span class="msg-clip">' + (item.has_attach ? '📎' : '') + '</span>' +
+        '<span class="msg-date">' + esc(fmtDate(item.date_ts)) + '</span>' +
+        '<span class="msg-size">' + esc(fmtCompactSize(item.size)) + '</span>' +
+        '</div>';
+    }).join('');
+  });
+
+  body.innerHTML = html;
   body.scrollTop = scrollTop;
   renderPager();
-  renderBatchBar();
+  renderMailSubbar();
 }
 
 function renderPager() {
@@ -1157,9 +1630,9 @@ function renderPager() {
   var data = state.list;
   if (!data) { pager.innerHTML = ''; return; }
   var pages = Math.max(1, Math.ceil(data.total / data.size));
-  pager.innerHTML = '<button class="btn small" data-page="prev"' + (data.page <= 1 ? ' disabled' : '') + '>上一页</button>' +
-    '<span>第 ' + data.page + ' / ' + pages + ' 页 · 共 ' + data.total + ' 封</span>' +
-    '<button class="btn small" data-page="next"' + (data.page >= pages ? ' disabled' : '') + '>下一页</button>';
+  pager.innerHTML = '<span class="pg-info">' + data.page + '/' + pages + '</span>' +
+    '<button type="button" class="pg-btn" data-page="prev" title="上一页"' + (data.page <= 1 ? ' disabled' : '') + '>‹</button>' +
+    '<button type="button" class="pg-btn" data-page="next" title="下一页"' + (data.page >= pages ? ' disabled' : '') + '>›</button>';
 }
 
 function selectedIds() {
@@ -1167,25 +1640,51 @@ function selectedIds() {
 }
 
 function renderBatchBar() {
-  var bar = $('#batchBar');
-  if (!bar) return;
-  var ids = selectedIds();
-  if (!ids.length) { bar.innerHTML = ''; return; }
-  var folder = currentFolderRow();
-  var isTrash = folder && folder.kind === 'trash';
-  bar.innerHTML = '<div class="batchbar">已选择 ' + ids.length + ' 封' +
-    '<button class="btn small" data-batch="read">标记已读</button>' +
-    '<button class="btn small" data-batch="unread">标记未读</button>' +
-    '<button class="btn small" data-batch="star">加星标</button>' +
-    '<button class="btn small" data-batch="unstar">取消星标</button>' +
-    '<button class="btn small" data-batch="move">移动到…</button>' +
-    '<button class="btn small danger" data-batch="delete">' + (isTrash ? '彻底删除' : '删除') + '</button>' +
-    '<button class="btn small ghost" data-batch="clear">取消选择</button>' +
-    '</div>';
+  renderMailSubbar();
 }
 
 function onListPaneClick(event) {
   var target = event.target;
+  var selMode = target.closest('[data-sel]');
+  if (selMode) {
+    var items = (state.list && state.list.items) || [];
+    state.selection = {};
+    var mode = selMode.dataset.sel;
+    if (mode === 'all') items.forEach(function (m) { state.selection[m.id] = true; });
+    else if (mode === 'unread') items.forEach(function (m) { if (!m.is_read) state.selection[m.id] = true; });
+    else if (mode === 'starred') items.forEach(function (m) { if (m.is_starred) state.selection[m.id] = true; });
+    renderMessageList();
+    return;
+  }
+  if (target.closest('[data-act="toggle-select-all"]')) {
+    var chk = $('#chkSelectAll');
+    var listItems = (state.list && state.list.items) || [];
+    state.selection = {};
+    if (chk && chk.checked) {
+      listItems.forEach(function (m) { state.selection[m.id] = true; });
+    }
+    renderMessageList();
+    return;
+  }
+  if (target.closest('[data-act="clear-search"]')) {
+    state.query = '';
+    state.page = 1;
+    renderHeaderStatus();
+    loadMessages();
+    return;
+  }
+  if (target.closest('[data-act="mark-page-read"]')) {
+    var unreadIds = ((state.list && state.list.items) || []).filter(function (m) { return !m.is_read; }).map(function (m) { return m.id; });
+    if (!unreadIds.length) { toast('本页没有未读邮件', ''); return; }
+    api('/api/messages/batch', { method: 'POST', body: { ids: unreadIds, action: 'read' } })
+      .then(function (data) {
+        toast('已将 ' + data.affected + ' 封邮件设为已读', 'ok');
+        loadMessages({ quiet: true });
+        reload().catch(function () { });
+      }).catch(function (err) { toast(err.message, 'err'); });
+    return;
+  }
+
   var pageBtn = target.closest('[data-page]');
   if (pageBtn) {
     state.page += pageBtn.dataset.page === 'next' ? 1 : -1;
@@ -1194,7 +1693,7 @@ function onListPaneClick(event) {
     return;
   }
   var filterBtn = target.closest('[data-filter]');
-  if (filterBtn) { state.filter = filterBtn.dataset.filter; state.page = 1; renderMail(); return; }
+  if (filterBtn) { state.filter = filterBtn.dataset.filter; state.page = 1; renderMail(); renderSidebar(); return; }
 
   var star = target.closest('[data-star]');
   if (star) {
@@ -1216,7 +1715,9 @@ function onListPaneClick(event) {
     event.stopPropagation();
     var cid = Number(checkbox.dataset.check);
     state.selection[cid] = checkbox.checked;
-    renderBatchBar();
+    var r = checkbox.closest('.msg-row');
+    if (r) r.classList.toggle('is-selected', checkbox.checked);
+    renderMailSubbar();
     return;
   }
 
@@ -1224,7 +1725,7 @@ function onListPaneClick(event) {
   if (batch) { handleBatch(batch.dataset.batch); return; }
 
   if (target.closest('[data-act="do-search"]')) { doSearch(); return; }
-  if (target.closest('[data-act="refresh-list"]')) { loadMessages(); return; }
+  if (target.closest('[data-act="refresh-list"]')) { loadMessages(); reload().catch(function () { }); return; }
   if (target.closest('[data-act="sync-current"]')) { syncCurrent(); return; }
   if (target.closest('[data-act="rename-folder"]')) { promptRenameFolder(); return; }
   if (target.closest('[data-act="delete-folder"]')) { promptDeleteFolder(); return; }
@@ -1242,7 +1743,7 @@ function onListPaneClick(event) {
 }
 
 function doSearch() {
-  var searchEl = $('#searchInput');
+  var searchEl = $('#globalSearchInput') || $('#searchInput');
   state.query = searchEl ? searchEl.value.trim() : '';
   state.page = 1;
   loadMessages();
@@ -1251,7 +1752,7 @@ function doSearch() {
 function handleBatch(action) {
   if (action === 'clear') { state.selection = {}; renderMessageList(); return; }
   var ids = selectedIds();
-  if (!ids.length) return;
+  if (!ids.length) { toast('请先勾选要操作的邮件', ''); return; }
   if (action === 'move') {
     var folder = currentFolderRow();
     openFolderPicker(function (folderId) {
@@ -1285,7 +1786,7 @@ function handleBatch(action) {
     return;
   }
   api('/api/messages/batch', { method: 'POST', body: { ids: ids, action: action } })
-    .then(function (data) { state.selection = {}; toast('操作完成（' + data.affected + ' 封）', 'ok'); loadMessages(); })
+    .then(function (data) { state.selection = {}; toast('操作完成（' + data.affected + ' 封）', 'ok'); loadMessages(); reload().catch(function () { }); })
     .catch(function (err) { toast(err.message, 'err'); });
 }
 
@@ -1328,7 +1829,7 @@ function markMessageReadQuietly(msg, paneRoot) {
     }
     if (paneRoot) {
       var toggle = $('[data-act="toggle-read"]', paneRoot);
-      if (toggle) toggle.textContent = '标记为未读';
+      if (toggle) toggle.textContent = '标为未读';
     }
     if (state.boot) refreshUnreadLocal();
   }).catch(function () { });
@@ -1336,56 +1837,105 @@ function markMessageReadQuietly(msg, paneRoot) {
 
 function refreshUnreadLocal() { reload().catch(function () { }); }
 
+function renderAddrPills(list, isSender) {
+  if (!list || !list.length) return '<span class="muted">—</span>';
+  return list.map(function (item) {
+    var txt = addrText(item);
+    return '<span class="addr-pill' + (isSender ? ' is-sender' : '') + '" title="' + esc(txt) + '">' + esc(txt) + '</span>';
+  }).join('');
+}
+
 function buildReaderHeadHtml(msg) {
   var mt = encodeURIComponent(msg.media_token || '');
   var toList = msg.to || [], ccList = msg.cc || [], bccList = msg.bcc || [];
-  var rcpCount = toList.length + ccList.length + bccList.length;
-  var rcpLines = '<div class="rcp-line" title="' + esc(addrList(toList)) + '">收件人：' + esc(addrList(toList) || '—') + '</div>' +
-    (ccList.length ? '<div class="rcp-line" title="' + esc(addrList(ccList)) + '">抄送：' + esc(addrList(ccList)) + '</div>' : '') +
-    (bccList.length ? '<div class="rcp-line" title="' + esc(addrList(bccList)) + '">密送：' + esc(addrList(bccList)) + '</div>' : '');
+  var atts = msg.attachments || [];
+  var attTotalSize = atts.reduce(function (s, a) { return s + (Number(a.size) || 0); }, 0);
+  var attNames = atts.map(function (a) { return a.filename || '附件'; }).slice(0, 3).join('、');
+  var inTrash = msg.folder_kind === 'trash';
+
   var html = '' +
-    '<div class="read-head">' +
-    '  <div style="display:flex;align-items:flex-start;gap:10px">' +
-    '    <div class="read-subject" style="flex:1;margin:0 0 6px">' + esc(msg.subject || '(无主题)') + '</div>' +
-    '    <button class="btn small ghost" data-act="close-read" style="flex:none">关闭标签</button>' +
-    '  </div>' +
-    '  <div class="read-meta">' +
-    '    <div class="meta-top">' +
-    '      <span class="who">' + esc(addrText(msg.from) || '(未知发件人)') + '</span>' +
-    (rcpCount > 1 ? '<button class="btn small meta-toggle" data-act="toggle-recipients">收件人详情 ▾</button>' : '') +
+    '<div class="read-toolbar">' +
+    '  <button type="button" class="btn small" data-act="back-to-list">« 返回</button>' +
+    '  <button type="button" class="btn small primary" data-act="reply">回复</button>' +
+    '  <button type="button" class="btn small" data-act="reply-all">回复全部</button>' +
+    '  <button type="button" class="btn small" data-act="forward">转发</button>' +
+    (msg.is_draft ? '  <button type="button" class="btn small netease-outline" data-act="edit-draft">继续编辑</button>' : '') +
+    '  <button type="button" class="btn small" data-act="delete-msg">' + (inTrash ? '彻底删除' : '删除') + '</button>' +
+    '  <div class="dd-wrap">' +
+    '    <button type="button" class="btn small" data-dd-toggle="1">标记为 <span class="dd-caret">▾</span></button>' +
+    '    <div class="dd-menu">' +
+    '      <button type="button" class="dd-item" data-act="toggle-read">' + (msg.is_read ? '标为未读' : '标为已读') + '</button>' +
+    '      <button type="button" class="dd-item" data-act="toggle-star">' + (msg.is_starred ? '取消星标' : '加星标') + '</button>' +
     '    </div>' +
-    '    <div class="meta-recipients">' + rcpLines + '</div>' +
-    '    <div class="meta-sub">' + esc(fmtFull(msg.date_ts)) + ' · ' + esc(fmtSize(msg.size)) + ' · ' +
-    '<span class="tag gray">' + esc(msg.account_email || '') + '</span> ' +
-    '<span class="tag gray">' + esc(msg.folder_name || '') + '</span></div>' +
     '  </div>' +
-    '</div>' +
-    '<div class="read-actions">' +
-    '  <button class="btn small primary" data-act="reply">回复</button>' +
-    '  <button class="btn small" data-act="reply-all">回复全部</button>' +
-    '  <button class="btn small" data-act="forward">转发</button>' +
-    '  <button class="btn small" data-act="toggle-star">' + (msg.is_starred ? '★ 取消星标' : '☆ 加星标') + '</button>' +
-    '  <button class="btn small" data-act="toggle-read">标记为' + (msg.is_read ? '未读' : '已读') + '</button>' +
-    '  <button class="btn small" data-act="move-msg">移动到…</button>' +
-    (msg.is_draft ? '<button class="btn small primary" data-act="edit-draft">继续编辑</button>' : '') +
+    '  <button type="button" class="btn small" data-act="move-msg">移动到…</button>' +
+    '  <div class="dd-wrap">' +
+    '    <button type="button" class="btn small" data-dd-toggle="1">更多 <span class="dd-caret">▾</span></button>' +
+    '    <div class="dd-menu">' +
+    '      <a class="dd-item" href="/api/messages/' + msg.id + '/raw?_mt=' + mt + '">⬇ 下载原邮件 (.eml)</a>' +
+    '      <div class="dd-sep"></div>' +
+    '      <button type="button" class="dd-item" data-act="close-read">关闭当前标签</button>' +
+    '    </div>' +
+    '  </div>' +
     '  <div class="spacer"></div>' +
-    '  <a class="btn small" href="/api/messages/' + msg.id + '/raw?_mt=' + mt + '">下载原邮件</a>' +
-    '  <button class="btn small danger" data-act="delete-msg">' + (msg.folder_kind === 'trash' ? '彻底删除' : '删除') + '</button>' +
+    '  <span class="tag gray">' + esc(msg.account_email || '') + (msg.folder_name ? ' · ' + esc(msg.folder_name) : '') + '</span>' +
+    '</div>' +
+
+    '<div class="read-head">' +
+    '  <div class="read-subject-row">' +
+    '    <h2 class="read-subject">' + esc(msg.subject || '(无主题)') + '</h2>' +
+    '    <button type="button" class="star-btn' + (msg.is_starred ? ' on' : '') + '" data-act="toggle-star" title="星标">' + (msg.is_starred ? '★' : '☆') + '</button>' +
+    '    <button type="button" class="link-btn" data-act="toggle-recipients">精简信息 ▴</button>' +
+    '  </div>' +
+    '  <div class="read-meta-table">' +
+    '    <div class="rm-row"><span class="rm-label">发件人：</span><span class="rm-val">' + renderAddrPills(msg.from ? [msg.from] : [], true) + '</span></div>' +
+    '    <div class="rm-row rm-extra"><span class="rm-label">收件人：</span><span class="rm-val">' + renderAddrPills(toList, false) + '</span></div>' +
+    (ccList.length ? '    <div class="rm-row rm-extra"><span class="rm-label">抄　送：</span><span class="rm-val">' + renderAddrPills(ccList, false) + '</span></div>' : '') +
+    (bccList.length ? '    <div class="rm-row rm-extra"><span class="rm-label">密　送：</span><span class="rm-val">' + renderAddrPills(bccList, false) + '</span></div>' : '') +
+    '    <div class="rm-row"><span class="rm-label">时　间：</span><span class="rm-val">' + esc(fmtFull(msg.date_ts)) + ' <span class="muted">(' + esc(fmtSize(msg.size)) + ')</span></span></div>' +
+    (atts.length ? '    <div class="rm-row"><span class="rm-label">附　件：</span><span class="rm-val">' + atts.length + ' 个（' + esc(attNames) + (atts.length > 3 ? ' 等' : '') + ' · ' + esc(fmtSize(attTotalSize)) + '） <button type="button" class="link-btn" data-act="scroll-attach">查看附件</button></span></div>' : '') +
+    '  </div>' +
     '</div>';
+
   if (msg.remote_images) {
     html += '<div class="read-banner"><span>此邮件包含 ' + msg.remote_images + ' 张外部图片，已默认阻止以避免被追踪。</span>' +
-      '<button class="btn small" data-act="show-images">显示图片</button></div>';
-  }
-  if (msg.attachments && msg.attachments.length) {
-    html += '<div class="attach-box"><div class="muted">附件（' + msg.attachments.length + '）</div><div class="attach-list">' +
-      msg.attachments.map(function (a) {
-        return '<button type="button" class="attach-item" data-act="attach-menu" data-index="' + a.part_index +
-          '" data-name="' + esc(a.filename || '') + '">' +
-          '<span>📎</span><span class="name" title="' + esc(a.filename) + '">' + esc(a.filename || '附件') + '</span>' +
-          '<span class="muted">' + esc(fmtSize(a.size)) + '</span></button>';
-      }).join('') + '</div></div>';
+      '<button type="button" class="btn small" data-act="show-images">显示图片</button></div>';
   }
   return html;
+}
+
+function buildReaderAttachHtml(msg) {
+  var atts = (msg && msg.attachments) || [];
+  if (!atts.length) return '';
+  var mt = encodeURIComponent(msg.media_token || '');
+  var totalSize = atts.reduce(function (s, a) { return s + (Number(a.size) || 0); }, 0);
+  var cards = atts.map(function (a) {
+    var name = a.filename || '附件';
+    var badge = fileBadgeFor(name);
+    var canPrev = !!(window.FnmailPreview && window.FnmailPreview.canPreview(name));
+    var canG = !!(window.FnmailPreview && window.FnmailPreview.canGoogleOffice && window.FnmailPreview.canGoogleOffice(name));
+    var dlUrl = '/api/messages/' + msg.id + '/parts/' + a.part_index + '?_mt=' + mt;
+    return '<div class="attach-card" data-act="' + (canPrev ? 'attach-preview' : 'attach-menu') + '" data-index="' + a.part_index + '" data-name="' + esc(name) + '" data-size="' + esc(fmtSize(a.size)) + '">' +
+      '  <span class="file-badge ' + badge.cls + '">' + esc(badge.text) + '</span>' +
+      '  <div class="attach-card-info">' +
+      '    <div class="attach-card-name" title="' + esc(name) + '">' + esc(name) + '</div>' +
+      '    <div class="attach-card-meta">' +
+      '      <span>' + esc(fmtSize(a.size)) + '</span>' +
+      '      <span class="attach-card-links">' +
+      (canPrev ? '<button type="button" data-act="attach-preview" data-index="' + a.part_index + '" data-name="' + esc(name) + '" data-size="' + esc(fmtSize(a.size)) + '">预览</button>' : '') +
+      (canG ? '<button type="button" data-act="attach-google" data-index="' + a.part_index + '" data-name="' + esc(name) + '">云端编辑</button>' : '') +
+      '        <a href="' + esc(dlUrl) + '" data-act="attach-download">下载</a>' +
+      '        <button type="button" data-act="attach-menu" data-index="' + a.part_index + '" data-name="' + esc(name) + '">更多</button>' +
+      '      </span>' +
+      '    </div>' +
+      '  </div>' +
+      '</div>';
+  }).join('');
+
+  return '<div class="attach-showcase">' +
+    '  <div class="attach-showcase-head"><span>📎 附件（' + atts.length + ' 个 · 共 ' + esc(fmtSize(totalSize)) + '）</span></div>' +
+    '  <div class="attach-cards">' + cards + '</div>' +
+    '</div>';
 }
 
 function openMessageInTab(id, subjectHint, opts) {
@@ -1404,7 +1954,9 @@ function openMessageInTab(id, subjectHint, opts) {
     title: subjectHint || '加载邮件…',
     cls: 'reader-tab',
     background: !!opts.background,
-    html: '<div class="reader-tab-head" style="display:contents"><div class="empty">正在读取邮件…</div></div><div class="read-body"></div>',
+    html: '<div class="reader-tab-head" style="display:contents"><div class="empty">正在读取邮件…</div></div>' +
+      '<div class="read-body"></div>' +
+      '<div class="reader-tab-foot hidden"></div>',
     onClose: function () {
       if (tabFrame) {
         try { tabFrame.setAttribute('src', 'about:blank'); } catch (e) { }
@@ -1440,11 +1992,24 @@ function openMessageInTab(id, subjectHint, opts) {
       if (banner) banner.remove();
     }
     ensureTabFrame(url);
+    var footBox = $('.reader-tab-foot', panel);
+    if (footBox) {
+      var attachHtml = buildReaderAttachHtml(msg);
+      footBox.innerHTML = attachHtml;
+      if (footBox.classList && typeof footBox.classList.toggle === 'function') {
+        footBox.classList.toggle('hidden', !attachHtml);
+      }
+    }
   }
 
   panel.addEventListener('click', function (event) {
     var btn = event.target.closest('[data-act]');
     if (!btn) return;
+    if (btn.dataset.act === 'attach-download') {
+      // 允许原生 <a> 下载并阻止冒泡触发卡片预览
+      event.stopPropagation();
+      return;
+    }
     dispatchReaderAction(btn.dataset.act, btn, {
       msg: tabCtx.msg,
       paneEl: panel,
@@ -1519,17 +2084,51 @@ function buildReplyAllTargets(msg) {
 function dispatchReaderAction(act, btn, rctx) {
   var msg = rctx.msg;
   if (act === 'close-read') { rctx.closeReader(); return; }
+  if (act === 'back-to-list') { openMailTab({ reloadList: false }); return; }
   if (!msg) return;
   var mt = encodeURIComponent(msg.media_token || '');
+  if (act === 'scroll-attach') {
+    var foot = rctx.paneEl && $('.reader-tab-foot', rctx.paneEl);
+    if (foot && typeof foot.scrollIntoView === 'function') foot.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    return;
+  }
+  if (act === 'attach-preview') {
+    var pIdx = Number(btn.dataset.index);
+    var pName = btn.dataset.name || '附件';
+    var pSize = btn.dataset.size || '';
+    if (window.FnmailPreview) {
+      window.FnmailPreview.open({
+        name: pName,
+        sizeText: pSize,
+        url: '/api/messages/' + msg.id + '/parts/' + pIdx + '?inline=1&_mt=' + mt,
+        downloadUrl: '/api/messages/' + msg.id + '/parts/' + pIdx + '?_mt=' + mt,
+        messageId: msg.id,
+        partIndex: pIdx,
+        accountId: msg.account_id,
+        msg: msg
+      });
+    }
+    return;
+  }
+  if (act === 'attach-google') {
+    openGoogleOfficeTab({
+      messageId: msg.id,
+      partIndex: Number(btn.dataset.index),
+      accountId: msg.account_id,
+      name: btn.dataset.name || '附件',
+      msg: msg
+    });
+    return;
+  }
   if (act === 'attach-menu') {
     openAttachmentMenu(msg, Number(btn.dataset.index), btn.dataset.name);
     return;
   }
   if (act === 'toggle-recipients') {
-    var meta = $('.read-meta', rctx.paneEl);
-    if (!meta) return;
-    var expanded = meta.classList.toggle('is-expanded');
-    btn.textContent = expanded ? '收件人详情 ▴' : '收件人详情 ▾';
+    var head = $('.read-head', rctx.paneEl);
+    if (!head) return;
+    var compact = head.classList.toggle('is-compact');
+    btn.textContent = compact ? '详细信息 ▾' : '精简信息 ▴';
     return;
   }
   if (act === 'show-images') {
@@ -1590,6 +2189,7 @@ function dispatchReaderAction(act, btn, rctx) {
   }
   if (act === 'edit-draft') {
     openCompose({
+      mode: 'draft',
       accountId: msg.account_id, draftId: msg.id,
       to: addrList(msg.to), cc: addrList(msg.cc), bcc: addrList(msg.bcc),
       subject: msg.subject,
@@ -1606,6 +2206,7 @@ function dispatchReaderAction(act, btn, rctx) {
         ? buildReplyAllTargets(msg)
         : { to: replyTargetText(msg), cc: '' };
       openCompose({
+        mode: act,
         accountId: msg.account_id,
         to: targets.to,
         cc: targets.cc,
@@ -1625,6 +2226,7 @@ function dispatchReaderAction(act, btn, rctx) {
         };
       });
       openCompose({
+        mode: 'forward',
         accountId: msg.account_id,
         subject: /^fwd:/i.test(subject) ? subject : 'Fwd: ' + subject,
         html: quoteHtml(msg, true),
@@ -1916,10 +2518,20 @@ function openCompose(opts) {
     return (accounts.filter(function (a) { return a.id === Number(accId); })[0] || {}).signature || '';
   }
 
+  var composeMode = opts.mode || (compose.draftId ? 'draft' : 'new');
+  var composeIcon = (composeMode === 'reply' || composeMode === 'reply-all')
+    ? '↩️'
+    : (composeMode === 'forward' ? '↪️' : (compose.draftId ? '📝' : '✏️'));
+
   function composeTitleFor(subj) {
     var s = String(subj || '').trim();
-    if (s) return '写信：' + s;
-    return compose.draftId ? '编辑草稿' : '写邮件';
+    var cleanRe = s.replace(/^(?:re|回复)\s*[:：]\s*/i, '').trim();
+    var cleanFwd = s.replace(/^(?:fwd?|转发)\s*[:：]\s*/i, '').trim();
+    if (composeMode === 'reply') return '回复：' + (cleanRe || '无主题');
+    if (composeMode === 'reply-all') return '回复全部：' + (cleanRe || '无主题');
+    if (composeMode === 'forward') return '转发：' + (cleanFwd || '无主题');
+    if (compose.draftId) return s ? ('草稿：' + s) : '编辑草稿';
+    return s ? ('写信：' + s) : '写邮件';
   }
 
   var signature = accountSignature(accountId);
@@ -1929,92 +2541,117 @@ function openCompose(opts) {
 
   var opened = openWorkTab({
     key: compose.draftId ? ('compose-draft:' + compose.draftId) : '',
-    icon: '✏️',
+    icon: composeIcon,
     title: composeTitleFor(opts.subject),
     cls: 'compose-tab',
     html:
-      '<div class="work-page-head">' +
-      '  <h3 data-cmp-el="headTitle">' + esc(composeTitleFor(opts.subject)) + '</h3>' +
-      '  <div class="spacer"></div>' +
-      '  <button class="btn small primary" data-cmp="send">发送</button>' +
-      '  <button class="btn small" data-cmp="save-draft">保存草稿</button>' +
-      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
-      '</div>' +
-      '<div class="compose-body">' +
-      '  <div class="field-row">' +
-      '    <div class="field"><label>发件账号</label><select data-cmp-el="account">' +
+      '<div class="compose-workspace">' +
+      '  <div class="compose-main">' +
+      '    <div class="compose-topbar">' +
+      '      <button type="button" class="btn small primary" data-cmp="send">➤ 发 送</button>' +
+      '      <button type="button" class="btn small" data-cmp="save-draft">存草稿</button>' +
+      '      <button type="button" class="btn small ghost" data-tab-close-self="1">取 消</button>' +
+      '      <div class="spacer"></div>' +
+      '      <button type="button" class="cmp-toggle-link" data-cmp="toggle-cc">添加抄送</button>' +
+      '      <button type="button" class="cmp-toggle-link" data-cmp="toggle-bcc">添加密送</button>' +
+      '      <button type="button" class="cmp-toggle-link is-active" data-cmp="toggle-contacts" title="展开/收起右侧通讯录">📒 通讯录</button>' +
+      '    </div>' +
+      '    <div class="compose-form">' +
+      '      <div class="compose-line">' +
+      '        <span class="compose-label">收件人</span>' +
+      '        <div class="compose-input-wrap">' +
+      '          <textarea data-cmp-el="to" class="addr-box compose-bare-input" rows="1" spellcheck="false" placeholder="输入姓名或邮箱，多人用逗号分隔">' +
+      esc(opts.to || '') + '</textarea>' +
+      '        </div>' +
+      '      </div>' +
+      '      <div class="compose-line hidden" data-cmp-el="ccRow">' +
+      '        <span class="compose-label">抄　送</span>' +
+      '        <div class="compose-input-wrap">' +
+      '          <input data-cmp-el="cc" class="compose-bare-input" type="text" value="' + esc(opts.cc || '') + '" placeholder="抄送邮箱，多人用逗号分隔">' +
+      '        </div>' +
+      '      </div>' +
+      '      <div class="compose-line hidden" data-cmp-el="bccRow">' +
+      '        <span class="compose-label">密　送</span>' +
+      '        <div class="compose-input-wrap">' +
+      '          <input data-cmp-el="bcc" class="compose-bare-input" type="text" value="' + esc(opts.bcc || '') + '" placeholder="密送邮箱，多人用逗号分隔">' +
+      '        </div>' +
+      '      </div>' +
+      '      <div class="compose-line">' +
+      '        <span class="compose-label">主　题</span>' +
+      '        <div class="compose-input-wrap">' +
+      '          <input data-cmp-el="subject" class="compose-bare-input" type="text" value="' + esc(opts.subject || '') + '" placeholder="请输入邮件主题">' +
+      '        </div>' +
+      '      </div>' +
+      '      <div class="compose-attach-strip">' +
+      '        <button type="button" class="compose-attach-link" data-cmp="add-attach">📎 添加附件</button>' +
+      '        <input data-cmp-el="file" type="file" multiple class="hidden">' +
+      '        <span class="muted" style="font-size:11.5px">支持将文件直接拖入本页面任意位置</span>' +
+      '        <div class="chips" data-cmp-el="attachChips"></div>' +
+      '      </div>' +
+      '      <div class="compose-editor-card">' +
+      '        <div class="editor-toolbar">' +
+      '          <button type="button" data-cmd="bold" title="加粗"><b>B</b></button>' +
+      '          <button type="button" data-cmd="italic" title="斜体"><i>I</i></button>' +
+      '          <button type="button" data-cmd="underline" title="下划线"><u>U</u></button>' +
+      '          <span class="tb-sep"></span>' +
+      '          <select class="tb-select" data-style="fontName" title="字体">' +
+      '            <option value="">字体</option>' +
+      '            <option value="Microsoft YaHei">微软雅黑</option>' +
+      '            <option value="SimSun">宋体</option>' +
+      '            <option value="SimHei">黑体</option>' +
+      '            <option value="KaiTi">楷体</option>' +
+      '            <option value="FangSong">仿宋</option>' +
+      '            <option value="Arial">Arial</option>' +
+      '            <option value="Times New Roman">Times New Roman</option>' +
+      '            <option value="Courier New">Courier New</option>' +
+      '          </select>' +
+      '          <select class="tb-select" data-style="fontSize" title="字号（像素）">' +
+      '            <option value="">字号</option>' +
+      '            <option value="12">12</option>' +
+      '            <option value="14">14</option>' +
+      '            <option value="16">16</option>' +
+      '            <option value="18">18</option>' +
+      '            <option value="20">20</option>' +
+      '            <option value="24">24</option>' +
+      '            <option value="32">32</option>' +
+      '          </select>' +
+      '          <label class="tb-color" title="文字颜色">字色' +
+      '            <input type="color" data-style="foreColor" value="#d93025"></label>' +
+      '          <label class="tb-color" title="文字底色 / 高亮">底色' +
+      '            <input type="color" data-style="backColor" value="#fff3a3"></label>' +
+      '          <span class="tb-sep"></span>' +
+      '          <button type="button" data-cmd="insertUnorderedList" title="项目符号">• 列表</button>' +
+      '          <button type="button" data-cmd="insertOrderedList" title="编号列表">1. 列表</button>' +
+      '          <button type="button" data-cmd="createLink" title="插入链接">链接</button>' +
+      '          <span class="tb-sep"></span>' +
+      '          <button type="button" data-tbl-toggle="1" title="插入表格 / 表格设置">▦ 表格</button>' +
+      '          <button type="button" data-cmd="removeFormat" title="清除格式">清格式</button>' +
+      '          <div class="tbl-panel hidden" data-cmp-el="tblPanel"></div>' +
+      '        </div>' +
+      '        <div class="editor" data-cmp-el="body" contenteditable="true" data-placeholder="在此输入邮件正文…"></div>' +
+      '      </div>' +
+      '    </div>' +
+      '    <div class="compose-bottombar">' +
+      '      <button type="button" class="btn small primary" data-cmp="send">发 送</button>' +
+      '      <button type="button" class="btn small ghost" data-tab-close-self="1">取 消</button>' +
+      '      <span class="compose-sender-pick"><span>发件人：</span>' +
+      '        <select data-cmp-el="account">' +
       accounts.map(function (a) {
         return '<option value="' + a.id + '"' + (a.id === accountId ? ' selected' : '') + '>' +
           esc(a.email || a.name) + (a.display_name ? '（' + esc(a.display_name) + '）' : '') + '</option>';
-      }).join('') + '</select></div>' +
-      '    <div class="field" style="flex:0 0 auto;align-self:flex-end">' +
-      '      <button class="btn small" data-cmp="pick-contact">从通讯录选择</button></div>' +
-      '  </div>' +
-      '  <div class="field"><label>收件人</label>' +
-      '<textarea data-cmp-el="to" class="addr-box" rows="1" spellcheck="false" placeholder="输入姓名或邮箱，多人用逗号分隔">' +
-      esc(opts.to || '') + '</textarea></div>' +
-      '  <div class="field">' +
-      '    <a href="javascript:void(0)" data-cmp="toggle-cc">显示抄送 / 密送</a>' +
-      '    <div data-cmp-el="ccWrap" style="display:none;margin-top:8px">' +
-      '      <div class="field"><label>抄送</label><input data-cmp-el="cc" type="text" value="' + esc(opts.cc || '') + '"></div>' +
-      '      <div class="field"><label>密送</label><input data-cmp-el="bcc" type="text" value="' + esc(opts.bcc || '') + '"></div>' +
+      }).join('') +
+      '        </select>' +
+      '      </span>' +
+      '      <div class="spacer"></div>' +
+      '      <span class="hint" data-cmp-el="status"></span>' +
       '    </div>' +
       '  </div>' +
-      '  <div class="field"><label>主题</label><input data-cmp-el="subject" type="text" value="' + esc(opts.subject || '') + '"></div>' +
-      '  <div class="field field-editor"><label>正文</label>' +
-      '    <div class="editor-toolbar">' +
-      '      <button data-cmd="bold" title="加粗"><b>B</b></button>' +
-      '      <button data-cmd="italic" title="斜体"><i>I</i></button>' +
-      '      <button data-cmd="underline" title="下划线"><u>U</u></button>' +
-      '      <span class="tb-sep"></span>' +
-      '      <select class="tb-select" data-style="fontName" title="字体">' +
-      '        <option value="">字体</option>' +
-      '        <option value="Microsoft YaHei">微软雅黑</option>' +
-      '        <option value="SimSun">宋体</option>' +
-      '        <option value="SimHei">黑体</option>' +
-      '        <option value="KaiTi">楷体</option>' +
-      '        <option value="FangSong">仿宋</option>' +
-      '        <option value="Arial">Arial</option>' +
-      '        <option value="Times New Roman">Times New Roman</option>' +
-      '        <option value="Courier New">Courier New</option>' +
-      '      </select>' +
-      '      <select class="tb-select" data-style="fontSize" title="字号（像素）">' +
-      '        <option value="">字号</option>' +
-      '        <option value="12">12</option>' +
-      '        <option value="14">14</option>' +
-      '        <option value="16">16</option>' +
-      '        <option value="18">18</option>' +
-      '        <option value="20">20</option>' +
-      '        <option value="24">24</option>' +
-      '        <option value="32">32</option>' +
-      '      </select>' +
-      '      <label class="tb-color" title="文字颜色">字色' +
-      '        <input type="color" data-style="foreColor" value="#d93025"></label>' +
-      '      <label class="tb-color" title="文字底色 / 高亮">底色' +
-      '        <input type="color" data-style="backColor" value="#fff3a3"></label>' +
-      '      <span class="tb-sep"></span>' +
-      '      <button data-cmd="insertUnorderedList" title="项目符号">• 列表</button>' +
-      '      <button data-cmd="insertOrderedList" title="编号列表">1. 列表</button>' +
-      '      <button data-cmd="createLink" title="插入链接">链接</button>' +
-      '      <span class="tb-sep"></span>' +
-      '      <button data-tbl-toggle="1" title="插入表格 / 表格设置">▦ 表格</button>' +
-      '      <button data-cmd="removeFormat" title="清除格式">清格式</button>' +
-      '      <div class="tbl-panel hidden" data-cmp-el="tblPanel"></div>' +
-      '    </div>' +
-      '    <div class="editor" data-cmp-el="body" contenteditable="true" data-placeholder="在此输入邮件正文…"></div>' +
-      '  </div>' +
-      '  <div class="field"><label>附件</label>' +
-      '    <input data-cmp-el="file" type="file" multiple>' +
-      '    <div class="hint">也可以直接把文件拖到本标签页任意位置添加</div>' +
-      '    <div class="chips" data-cmp-el="attachChips"></div>' +
-      '  </div>' +
-      '</div>' +
-      '<div class="work-page-foot">' +
-      '  <button class="btn primary" data-cmp="send">发送</button>' +
-      '  <button class="btn" data-cmp="save-draft">保存草稿</button>' +
-      '  <div class="spacer"></div>' +
-      '  <span class="hint" data-cmp-el="status"></span>' +
-      '  <button class="btn ghost" data-tab-close-self="1">关闭标签</button>' +
+      '  <aside class="compose-aside" data-cmp-el="aside">' +
+      '    <div class="compose-aside-head"><span>通讯录</span><button type="button" class="side-sec-btn" data-cmp="toggle-contacts" title="收起通讯录">×</button></div>' +
+      '    <div class="compose-aside-search"><input type="search" data-cmp-el="asideSearch" placeholder="查找联系人…"></div>' +
+      '    <button type="button" class="compose-self-btn" data-cmp="mail-self">✉️ 给自己写一封信</button>' +
+      '    <div class="compose-tree" data-cmp-el="asideTree"><div class="hint" style="padding:10px">正在加载联系人…</div></div>' +
+      '  </aside>' +
       '</div>',
     beforeClose: function (proceed) {
       if (checkDirtyFn && checkDirtyFn()) {
@@ -2030,10 +2667,15 @@ function openCompose(opts) {
       function cmpEl(name) { return $('[data-cmp-el="' + name + '"]', wrapper); }
       var editor = cmpEl('body');
       var subjectInput = cmpEl('subject');
-      var headTitle = cmpEl('headTitle');
       var addrBox = cmpEl('to');
       var ccBox = cmpEl('cc');
       var bccBox = cmpEl('bcc');
+      var ccRow = cmpEl('ccRow');
+      var bccRow = cmpEl('bccRow');
+      var aside = cmpEl('aside');
+      var asideSearch = cmpEl('asideSearch');
+      var asideTree = cmpEl('asideTree');
+      var activeRecipientBox = addrBox;
 
       var sigBlock = signatureHtml(signature);
       var body = initialHtml || '';
@@ -2070,9 +2712,21 @@ function openCompose(opts) {
       }
 
       function syncSubjectTitle() {
-        var nextTitle = composeTitleFor(subjectInput ? subjectInput.value : '');
-        setWorkTabTitle(tabId, nextTitle);
-        if (headTitle) headTitle.textContent = nextTitle;
+        setWorkTabTitle(tabId, composeTitleFor(subjectInput ? subjectInput.value : ''));
+      }
+
+      function setCcVisible(show) {
+        if (!ccRow) return;
+        ccRow.classList.toggle('hidden', !show);
+        var btn = $('[data-cmp="toggle-cc"]', wrapper);
+        if (btn) btn.textContent = show ? '删除抄送' : '添加抄送';
+      }
+
+      function setBccVisible(show) {
+        if (!bccRow) return;
+        bccRow.classList.toggle('hidden', !show);
+        var btn = $('[data-cmp="toggle-bcc"]', wrapper);
+        if (btn) btn.textContent = show ? '删除密送' : '添加密送';
       }
 
       function renderAttachChips() {
@@ -2094,12 +2748,75 @@ function openCompose(opts) {
         });
       }
 
-      function appendRecipients(list) {
-        if (!addrBox) return;
-        var parts = parseAddressInput(addrBox.value).concat(list);
-        addrBox.value = parts.join(', ');
-        autoGrowAddrBox(addrBox);
+      function appendRecipientTo(box, valueStr) {
+        var target = box || addrBox;
+        if (!target || !valueStr) return;
+        var existingParts = parseAddressInput(target.value);
+        var targetMail = extractAddrEmail(valueStr);
+        var exists = existingParts.some(function (p) {
+          var pm = extractAddrEmail(p);
+          return pm && targetMail && pm === targetMail;
+        });
+        if (exists) {
+          toast('该联系人已在当前栏位中', '');
+          return;
+        }
+        existingParts.push(valueStr);
+        target.value = existingParts.join(', ');
+        if (target === addrBox) autoGrowAddrBox(addrBox);
+        if (target === ccBox) setCcVisible(true);
+        if (target === bccBox) setBccVisible(true);
         syncDirtyState();
+        target.focus();
+      }
+
+      function renderAsideContacts(list) {
+        if (!asideTree) return;
+        var q = ((asideSearch && asideSearch.value) || '').trim().toLowerCase();
+        var filtered = (list || []).filter(function (c) {
+          if (!c.email) return false;
+          if (!q) return true;
+          return (c.name || '').toLowerCase().indexOf(q) >= 0 ||
+            (c.email || '').toLowerCase().indexOf(q) >= 0 ||
+            (c.company || '').toLowerCase().indexOf(q) >= 0;
+        });
+        if (!filtered.length) {
+          asideTree.innerHTML = '<div class="hint" style="padding:10px">' + (q ? '未找到匹配联系人' : '通讯录暂无联系人') + '</div>';
+          return;
+        }
+        var groups = [];
+        var groupMap = {};
+        var favs = filtered.filter(function (c) { return !!c.is_favorite; });
+        if (favs.length) groups.push({ title: '常用联系人', items: favs });
+
+        var ungrouped = [];
+        filtered.forEach(function (c) {
+          var gs = c.groups || [];
+          if (!gs.length) { ungrouped.push(c); return; }
+          gs.forEach(function (gName) {
+            if (!groupMap[gName]) {
+              groupMap[gName] = { title: gName, items: [] };
+              groups.push(groupMap[gName]);
+            }
+            groupMap[gName].items.push(c);
+          });
+        });
+        if (ungrouped.length) groups.push({ title: groups.length ? '其他联系人' : '全部联系人', items: ungrouped });
+
+        asideTree.innerHTML = groups.map(function (g) {
+          return '<div class="ct-group">' +
+            '  <button type="button" class="ct-group-btn" data-ct-grp="1"><span class="ct-arrow">▾</span><span>' + esc(g.title) + '</span><span class="ct-cnt">' + g.items.length + '</span></button>' +
+            '  <div class="ct-group-items">' +
+            g.items.map(function (c) {
+              var formatted = addrText({ name: c.name || '', addr: c.email });
+              return '<button type="button" class="ct-leaf-btn" data-ct-pick="' + esc(formatted) + '" title="点击添加到收件栏：' + esc(formatted) + '">' +
+                '<span class="ct-leaf-name">' + esc(c.name || c.email) + '</span>' +
+                (c.name ? '<span class="ct-leaf-mail">' + esc(c.email) + '</span>' : '') +
+                '</button>';
+            }).join('') +
+            '  </div>' +
+            '</div>';
+        }).join('');
       }
 
       function rememberCaret() {
@@ -2154,6 +2871,21 @@ function openCompose(opts) {
       });
 
       wrapper.addEventListener('click', function (event) {
+        var grpBtn = event.target.closest('[data-ct-grp]');
+        if (grpBtn) {
+          var itemsWrap = grpBtn.nextElementSibling;
+          var arrow = grpBtn.querySelector('.ct-arrow');
+          if (itemsWrap) {
+            var collapsed = itemsWrap.classList.toggle('is-collapsed');
+            if (arrow) arrow.textContent = collapsed ? '▸' : '▾';
+          }
+          return;
+        }
+        var pickBtn = event.target.closest('[data-ct-pick]');
+        if (pickBtn) {
+          appendRecipientTo(activeRecipientBox || addrBox, pickBtn.dataset.ctPick);
+          return;
+        }
         var cmdBtn = event.target.closest('[data-cmd]');
         if (cmdBtn) {
           event.preventDefault();
@@ -2172,11 +2904,43 @@ function openCompose(opts) {
         if (!action) return;
         var act = action.dataset.cmp;
         if (act === 'toggle-cc') {
-          var wrap = cmpEl('ccWrap');
-          if (wrap) wrap.style.display = wrap.style.display === 'none' ? '' : 'none';
+          var nextCc = ccRow && ccRow.classList.contains('hidden');
+          setCcVisible(nextCc);
+          if (nextCc && ccBox) ccBox.focus();
+          else if (ccBox) { ccBox.value = ''; syncDirtyState(); }
           return;
         }
-        if (act === 'pick-contact') { openContactPicker(function (list) { appendRecipients(list); }); return; }
+        if (act === 'toggle-bcc') {
+          var nextBcc = bccRow && bccRow.classList.contains('hidden');
+          setBccVisible(nextBcc);
+          if (nextBcc && bccBox) bccBox.focus();
+          else if (bccBox) { bccBox.value = ''; syncDirtyState(); }
+          return;
+        }
+        if (act === 'toggle-contacts') {
+          if (!aside) return;
+          var isNarrow = typeof window !== 'undefined' && window.innerWidth && window.innerWidth <= 860;
+          if (isNarrow) {
+            aside.classList.toggle('is-mobile-open');
+          } else {
+            var hidden = aside.classList.toggle('is-collapsed');
+            var topCtBtn = $('[data-cmp="toggle-contacts"].cmp-toggle-link', wrapper);
+            if (topCtBtn) topCtBtn.classList.toggle('is-active', !hidden);
+          }
+          return;
+        }
+        if (act === 'add-attach') {
+          var fInput = cmpEl('file');
+          if (fInput) { fInput.value = ''; fInput.click(); }
+          return;
+        }
+        if (act === 'mail-self') {
+          var curAcc = accounts.filter(function (a) { return a.id === Number(compose.accountId); })[0] || accounts[0];
+          if (curAcc && curAcc.email) {
+            appendRecipientTo(activeRecipientBox || addrBox, addrText({ name: curAcc.display_name || curAcc.name || '', addr: curAcc.email }));
+          }
+          return;
+        }
         if (act === 'send') { sendComposeTab(wrapper, compose, tabId, false); return; }
         if (act === 'save-draft') {
           sendComposeTab(wrapper, compose, tabId, true, function () {
@@ -2269,6 +3033,7 @@ function openCompose(opts) {
       [addrBox, ccBox, bccBox].forEach(function (box) {
         if (box) {
           attachContactSuggest(box);
+          box.addEventListener('focus', function () { activeRecipientBox = box; });
           box.addEventListener('input', syncDirtyState);
         }
       });
@@ -2278,14 +3043,19 @@ function openCompose(opts) {
           syncDirtyState();
         });
       }
-      loadSuggestContacts();
+      if (asideSearch) {
+        asideSearch.addEventListener('input', function () {
+          renderAsideContacts(suggestContacts || []);
+        });
+      }
+      loadSuggestContacts().then(function (list) {
+        renderAsideContacts(list);
+      });
       addrBox.addEventListener('input', function () { autoGrowAddrBox(addrBox); });
       autoGrowAddrBox(addrBox);
 
-      if ((opts.cc && String(opts.cc).trim()) || (opts.bcc && String(opts.bcc).trim())) {
-        var ccWrap = cmpEl('ccWrap');
-        if (ccWrap) ccWrap.style.display = '';
-      }
+      if (opts.cc && String(opts.cc).trim()) setCcVisible(true);
+      if (opts.bcc && String(opts.bcc).trim()) setBccVisible(true);
       renderAttachChips();
 
       initialSnapshot = snapshotCompose();
@@ -2937,7 +3707,6 @@ function openContactsTab() {
       '  <button class="btn small" data-act="contact-import">导入 CSV</button>' +
       '  <button class="btn small" data-act="contact-template">下载模板</button>' +
       '  <button class="btn small" data-act="contact-export">导出 CSV</button>' +
-      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
       '  <input type="file" data-ct-list="file" accept=".csv,text/csv" class="hidden">' +
       '</div>' +
       '<div class="list-body" data-ct-list="body"></div>',
@@ -3072,9 +3841,7 @@ function openContactModal(contact) {
       '<div class="work-page-head">' +
       '  <h3 data-ct-el="headTitle">' + esc(initTitle) + '</h3>' +
       '  <div class="spacer"></div>' +
-      '  <button class="btn small primary" data-ct="save">保存</button>' +
       (contact.email ? '<button class="btn small" data-ct="write">写邮件</button>' : '') +
-      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
       '</div>' +
       '<div class="work-page-body"><div class="work-page-inner">' +
       '  <div class="field-row">' +
@@ -3405,8 +4172,7 @@ function renderAccountsInto(pane) {
   var html = '<div class="panel"><div class="panel-head"><h2>邮箱账号</h2>' +
     '<div class="spacer"></div>' +
     '<button class="btn small primary" data-act="account-new">新增账号</button>' +
-    '<button class="btn small" data-act="account-refresh">刷新状态</button>' +
-    '<button class="btn small ghost" data-tab-close-self="1">关闭标签</button></div>';
+    '<button class="btn small" data-act="account-refresh">刷新状态</button></div>';
   if (!accounts.length) {
     html += '<div class="card"><div class="empty"><div class="big">还没有邮箱账号</div>' +
       '<div>支持的收信协议：POP3 / IMAP；发信协议：SMTP。' +
@@ -3570,11 +4336,6 @@ function openAccountModal(account) {
     html:
       '<div class="work-page-head">' +
       '  <h3 data-ac-el="headTitle">' + esc(initTitle) + '</h3>' +
-      '  <div class="spacer"></div>' +
-      '  <button class="btn small primary" data-ac="save">保存</button>' +
-      '  <button class="btn small" data-ac="test-in">测试收信</button>' +
-      '  <button class="btn small" data-ac="test-out">测试发信</button>' +
-      '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
       '</div>' +
       '<div class="work-page-body"><div class="work-page-inner">' +
       '  <div class="field-row">' +
@@ -3831,8 +4592,7 @@ function openLogsTab() {
     title: '运行日志',
     html: '<div class="panel"><div class="panel-head"><h2>运行日志</h2>' +
       '<div class="spacer"></div>' +
-      '<button class="btn small" data-act="log-refresh">刷新</button>' +
-      '<button class="btn small ghost" data-tab-close-self="1">关闭标签</button></div>' +
+      '<button class="btn small" data-act="log-refresh">刷新</button></div>' +
       '<div data-log-el="body" class="card" style="padding:0;overflow:auto;max-height:calc(100vh - 180px)">正在加载…</div></div>',
     onMount: function (panel) {
       panel.addEventListener('click', function (event) {
@@ -4277,14 +5037,13 @@ function openGoogleOfficeTab(opts) {
     title: '云端编辑：' + label,
     cls: 'google-office-tab',
     html:
-      '<div class="google-deck">' +
-      '  <div class="google-deck-row">' +
+      '<div class="google-bar">' +
+      '  <div class="google-bar-title">' +
+      '    <span class="file-badge sm ' + fileBadgeFor(label).cls + '">' + esc(fileBadgeFor(label).text) + '</span>' +
       '    <strong data-go-el="docTitle">' + esc(label) + '</strong>' +
-      '    <span class="google-badge" data-go-el="kindBadge">Google Office</span>' +
-      '    <span class="google-meta" data-go-el="metaText">正在准备云端文档…</span>' +
-      '    <div class="spacer"></div>' +
-      '    <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
       '  </div>' +
+      '  <span class="google-meta" data-go-el="metaText">正在准备云端文档…</span>' +
+      '  <div class="spacer"></div>' +
       '</div>' +
       '<div class="google-stage"><div class="preview-status">正在连接 Google Drive 并转换文档格式，请稍候…</div></div>',
     onMount: function (panel, tabId) {
@@ -4347,8 +5106,8 @@ function openGoogleOfficeTab(opts) {
           '  <p>已转换为 <b>' + esc(s.google_kind_label) + '</b> 并保存在你的 Google Drive 专属目录中。Google 编辑器会自动实时保存你的每一次修改。</p>' +
           '  <ol class="google-launch-steps">' +
           '    <li>点击下方「在新窗口打开完整 Google 编辑器」进行在线预览与编辑（避免浏览器拦截跨域 iframe Cookie）。</li>' +
-          '    <li>编辑完成后回到本标签页，直接在上方工具栏选择导出格式并点击：<b>下载到本地</b>、<b>编辑完直接回复 / 发新邮件</b> 或 <b>直接存到 NAS</b>。</li>' +
-          '    <li>无需再使用云端副本时，可点击「删除云端副本」释放你的 Google Drive 空间。</li>' +
+          '    <li>编辑完成后回到本标签页，直接在上方工具栏选择导出格式并点击：<b>保存到本地</b>、<b>存到 NAS</b> 或展开 <b>作为附件发信</b>。</li>' +
+          '    <li>无需再使用云端副本时，可在右上角「⋯ 更多」中选择「删除云端副本」释放 Google Drive 空间。</li>' +
           '  </ol>' +
           '  <div class="google-launch-btns">' +
           '    <a class="btn primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 在新窗口打开完整 Google 编辑器</a>' +
@@ -4362,47 +5121,56 @@ function openGoogleOfficeTab(opts) {
       function renderWorkspace(data) {
         sessionData = data;
         var s = data.session;
+        var badge = fileBadgeFor(s.orig_filename);
         setWorkTabTitle(tabId, '云端编辑：' + s.orig_filename);
+        var tab = getWorkTab(tabId);
+        if (tab) tab.tooltip = 'Google 云端编辑：' + s.orig_filename;
         var formats = data.export_formats || [];
         var defExt = data.default_export_ext || (formats[0] && formats[0].ext) || 'docx';
         var defName = data.default_export_filename || replaceFileExt(s.orig_filename, defExt);
         var metaPieces = [];
-        metaPieces.push(data.reused ? '已复用云端会话' : '已新上传并转换');
-        if (s.remote_modified_time) metaPieces.push('云端更新：' + fmtIsoTime(s.remote_modified_time));
+        metaPieces.push(data.reused ? '已复用会话' : '已转换');
+        if (s.remote_modified_time) metaPieces.push(fmtIsoTime(s.remote_modified_time));
 
-        var deck = $('.google-deck', panel);
-        deck.innerHTML =
-          '<div class="google-deck-row">' +
+        var bar = $('.google-bar', panel);
+        bar.innerHTML =
+          '<div class="google-bar-title">' +
+          '  <span class="file-badge sm ' + badge.cls + '">' + esc(badge.text) + '</span>' +
           '  <strong data-go-el="docTitle" title="' + esc(s.orig_filename) + '">' + esc(s.orig_filename) + '</strong>' +
-          '  <span class="google-badge">' + esc((s.google_icon || '☁️') + ' ' + (s.google_short_label || 'Google')) + '</span>' +
-          '  <span class="google-meta" data-go-el="metaText">' + esc(metaPieces.join(' · ')) + '</span>' +
-          '  <div class="spacer"></div>' +
-          '  <div class="google-view-switch">' +
-          '    <button type="button" data-go-view="deck">操作面板</button>' +
-          '    <button type="button" data-go-view="preview">内嵌预览</button>' +
-          '    <button type="button" data-go-view="edit">尝试内嵌编辑</button>' +
-          '  </div>' +
-          '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开 Google 编辑器</a>' +
-          '  <button class="btn small" data-go-act="sync">🔄 同步状态</button>' +
-          '  <button class="btn small" data-go-act="reupload">重新上传原附件</button>' +
-          '  <button class="btn small danger" data-go-act="delete-cloud">🗑 删除云端副本</button>' +
-          '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
           '</div>' +
-          '<div class="google-export-bar">' +
-          '  <label>导出格式</label>' +
-          '  <select data-go-el="exportFmt">' +
+          '<span class="google-meta" data-go-el="metaText">' + esc(metaPieces.join(' · ')) + '</span>' +
+          '<div class="google-view-switch">' +
+          '  <button type="button" data-go-view="deck">面板</button>' +
+          '  <button type="button" data-go-view="preview">预览</button>' +
+          '  <button type="button" data-go-view="edit">内嵌</button>' +
+          '</div>' +
+          '<div class="spacer"></div>' +
+          '<div class="google-export-inline">' +
+          '  <select data-go-el="exportFmt" title="导出格式">' +
           formats.map(function (f) {
             return '<option value="' + esc(f.ext) + '"' + (f.ext === defExt ? ' selected' : '') + '>' + esc(f.label) + '</option>';
           }).join('') +
           '  </select>' +
-          '  <label>文件名</label>' +
-          '  <input data-go-el="exportName" type="text" value="' + esc(defName) + '">' +
-          '  <div class="google-export-actions">' +
-          '    <button class="btn small primary" data-go-act="download">⬇ 下载到本地</button>' +
-          '    <button class="btn small" data-go-act="reply">↩ 编辑完直接回复</button>' +
-          '    <button class="btn small" data-go-act="reply-all">↩ 回复全部</button>' +
-          '    <button class="btn small" data-go-act="new-mail">✉ 编辑完发新邮件</button>' +
-          '    <button class="btn small" data-go-act="save-nas">💾 直接存到 NAS</button>' +
+          '  <input data-go-el="exportName" type="text" value="' + esc(defName) + '" title="导出文件名">' +
+          '</div>' +
+          '<a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 打开编辑器</a>' +
+          '<button type="button" class="btn small netease-outline" data-go-act="download">⬇ 保存到本地</button>' +
+          '<button type="button" class="btn small" data-go-act="save-nas">💾 存到 NAS</button>' +
+          '<div class="dd-wrap is-right">' +
+          '  <button type="button" class="btn small" data-dd-toggle="1">✉ 用附件回复 / 发信 <span class="dd-caret">▾</span></button>' +
+          '  <div class="dd-menu">' +
+          '    <button type="button" class="dd-item" data-go-act="reply">↩ 直接回复原邮件</button>' +
+          '    <button type="button" class="dd-item" data-go-act="reply-all">↩ 回复全部</button>' +
+          '    <button type="button" class="dd-item" data-go-act="new-mail">✉ 发起新邮件</button>' +
+          '  </div>' +
+          '</div>' +
+          '<div class="dd-wrap is-right">' +
+          '  <button type="button" class="btn small" data-dd-toggle="1" title="更多操作">⋯ 更多 <span class="dd-caret">▾</span></button>' +
+          '  <div class="dd-menu">' +
+          '    <button type="button" class="dd-item" data-go-act="sync">🔄 同步云端状态</button>' +
+          '    <button type="button" class="dd-item" data-go-act="reupload">⤴ 重新上传原附件</button>' +
+          '    <div class="dd-sep"></div>' +
+          '    <button type="button" class="dd-item danger" data-go-act="delete-cloud">🗑 删除云端副本</button>' +
           '  </div>' +
           '</div>';
 
@@ -4463,6 +5231,7 @@ function openGoogleOfficeTab(opts) {
           if (triggerBtn) { triggerBtn.disabled = false; triggerBtn.textContent = origText; }
           if (mode === 'new-mail' || !origMsg) {
             openCompose({
+              mode: 'new',
               accountId: opts.accountId || (sessionData.session && sessionData.session.account_id) || undefined,
               subject: stripFileExt(staged.filename),
               attachments: [staged]
@@ -4475,6 +5244,7 @@ function openGoogleOfficeTab(opts) {
             ? buildReplyAllTargets(origMsg)
             : { to: replyTargetText(origMsg), cc: '' };
           openCompose({
+            mode: mode,
             accountId: origMsg.account_id,
             to: targets.to,
             cc: targets.cc,
@@ -4603,8 +5373,7 @@ function openToolsTab() {
     viewName: 'tools',
     icon: '🛠️',
     title: '系统工具',
-    html: '<div class="panel"><div class="panel-head"><h2>工具</h2>' +
-      '<div class="spacer"></div><button class="btn small ghost" data-tab-close-self="1">关闭标签</button></div>' +
+    html: '<div class="panel"><div class="panel-head"><h2>系统工具</h2></div>' +
       '<div class="grid-2">' +
       '  <div class="card">' +
       '    <div class="card-title">端口冲突检测</div>' +
@@ -4829,10 +5598,95 @@ function promptEmptyFolder() {
 /* ===================================================================== 全局绑定 */
 
 function bindEvents() {
-  $('#splashForm').addEventListener('submit', submitSplash);
-  $('#sidebar').addEventListener('click', onSidebarClick);
-  $('#btnSidebar').addEventListener('click', toggleSidebar);
-  $('#sideBackdrop').addEventListener('click', closeSidebar);
+  var splashForm = $('#splashForm');
+  if (splashForm) splashForm.addEventListener('submit', submitSplash);
+  var sidebar = $('#sidebar');
+  if (sidebar) sidebar.addEventListener('click', onSidebarClick);
+  var btnSidebar = $('#btnSidebar');
+  if (btnSidebar) btnSidebar.addEventListener('click', toggleSidebar);
+  var sideBackdrop = $('#sideBackdrop');
+  if (sideBackdrop) sideBackdrop.addEventListener('click', closeSidebar);
+
+  // 全局下拉菜单点击控制
+  if (document && typeof document.addEventListener === 'function') {
+    document.addEventListener('click', function (event) {
+      var toggle = event.target.closest && event.target.closest('[data-dd-toggle]');
+      if (toggle) {
+        var wrap = toggle.closest('.dd-wrap');
+        if (!wrap) return;
+        event.stopPropagation();
+        var willOpen = !wrap.classList.contains('is-open');
+        closeAllDropdowns();
+        if (willOpen) wrap.classList.add('is-open');
+        return;
+      }
+      if (event.target.closest && event.target.closest('.dd-item')) {
+        closeAllDropdowns();
+        return;
+      }
+      if (!event.target.closest || !event.target.closest('.dd-menu')) {
+        closeAllDropdowns();
+      }
+    });
+  }
+
+  var switchMenu = $('#accountSwitchMenu');
+  if (switchMenu) {
+    switchMenu.addEventListener('click', function (event) {
+      var item = event.target.closest('[data-switch-account],[data-switch-kind],[data-switch-act]');
+      if (!item) return;
+      if (item.dataset.switchAct === 'accounts') { openAccountsTab(); return; }
+      if (item.dataset.switchAct === 'add-account') { openAccountModal(null); return; }
+      if (item.dataset.switchKind) {
+        state.target = { accountId: null, folderId: null, kind: item.dataset.switchKind };
+        state.filter = 'all'; state.page = 1; state.selection = {};
+        switchToMailFolder();
+        return;
+      }
+      if (item.dataset.switchAccount) {
+        state.target = { accountId: Number(item.dataset.switchAccount), folderId: null, kind: 'inbox' };
+        state.filter = 'all'; state.page = 1; state.selection = {};
+        switchToMailFolder();
+      }
+    });
+  }
+
+  var gsForm = $('#globalSearchForm');
+  var gsInput = $('#globalSearchInput');
+  var gsClear = $('#globalSearchClear');
+  if (gsForm && gsInput) {
+    gsForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      state.query = gsInput.value.trim();
+      state.page = 1;
+      if (gsClear) gsClear.classList.toggle('hidden', !state.query);
+      openMailTab({ reloadList: true });
+    });
+    gsInput.addEventListener('input', function () {
+      if (gsClear) gsClear.classList.toggle('hidden', !gsInput.value);
+    });
+  }
+  if (gsClear && gsInput) {
+    gsClear.addEventListener('click', function () {
+      gsInput.value = '';
+      state.query = '';
+      state.page = 1;
+      gsClear.classList.add('hidden');
+      if ($('#listBody')) loadMessages();
+    });
+  }
+
+  var emptyWs = $('#emptyWorkspace');
+  if (emptyWs) {
+    emptyWs.addEventListener('click', function (event) {
+      var btn = event.target.closest('[data-empty-act]');
+      if (!btn) return;
+      var act = btn.dataset.emptyAct;
+      if (act === 'compose') openCompose({});
+      else if (act === 'mail') openMailTab({ reloadList: true });
+      else if (act === 'home') openHomeTab();
+    });
+  }
 
   var tabBar = $('#tabBar');
   if (tabBar) {
@@ -4863,20 +5717,29 @@ function bindEvents() {
   $$('.view-btn').forEach(function (btn) {
     btn.addEventListener('click', function () { setView(btn.dataset.view); });
   });
-  $('#btnCompose').addEventListener('click', function () { openCompose({}); });
-  $('#btnOpenExternal').addEventListener('click', openExternal);
-  $('#btnLogout').addEventListener('click', doLogout);
-  $('#btnSyncAll').addEventListener('click', function () {
-    syncCurrent();
-    setTimeout(function () { reload().then(refreshAccountsTab); }, 1200);
-  });
-  $('#modalRoot').addEventListener('click', function (event) {
-    if (event.target.closest('[data-act="close-modal"]')) requestCloseModal();
-  });
-  document.addEventListener('keydown', function (event) {
-    if (event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Escape' && !$('#modalRoot').classList.contains('hidden')) requestCloseModal();
-  });
+  var btnNotifyTop = $('#btnNotifyTop');
+  if (btnNotifyTop) btnNotifyTop.addEventListener('click', toggleNotify);
+  var btnOpenExt = $('#btnOpenExternal');
+  if (btnOpenExt) btnOpenExt.addEventListener('click', openExternal);
+  var btnLogout = $('#btnLogout');
+  if (btnLogout) btnLogout.addEventListener('click', doLogout);
+
+  var modalRoot = $('#modalRoot');
+  if (modalRoot) {
+    modalRoot.addEventListener('click', function (event) {
+      if (event.target.closest('[data-act="close-modal"]')) requestCloseModal();
+    });
+  }
+  if (document && typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', function (event) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') {
+        closeAllDropdowns();
+        var mr = $('#modalRoot');
+        if (mr && !mr.classList.contains('hidden')) requestCloseModal();
+      }
+    });
+  }
 }
 
 /* ===================================================================== 启动 */

@@ -819,8 +819,14 @@ function makeEl(tag, id) {
     remove() { if (this.parentNode) this.parentNode.removeChild(this); },
     addEventListener() {},
     querySelector(sel) {
-      if (sel === '.preview-stage' || sel === '.read-body' || sel === '.reader-tab-head') return makeEl('div');
       if (sel === '#listPane') return byId.listPane;
+      if (sel === '.preview-stage' || sel === '.read-body' || sel === '.reader-tab-head' ||
+          sel === '.editor-toolbar' || sel === '.google-stage' || sel === '.google-bar' ||
+          sel.startsWith('[data-cmp-el=') || sel.startsWith('[data-tbl-el=')) {
+        const node = makeEl('div');
+        node.parentNode = this;
+        return node;
+      }
       return null;
     },
     querySelectorAll() { return []; },
@@ -863,15 +869,35 @@ const doc = {
   querySelectorAll: () => []
 };
 
-const fetchMock = (url) => Promise.resolve({
-  ok: true,
-  status: 200,
-  text: () => Promise.resolve(JSON.stringify(
-    String(url).includes('/api/messages/101')
-      ? { message: { id: 101, folder_id: 3, is_read: 1, subject: '测试信件101', from: { name: 'A', addr: 'a@ex.com' }, to: [], cc: [], bcc: [], attachments: [], media_token: 'mt101' } }
-      : { items: [], total: 0, page: 1, size: 50 }
-  ))
-});
+const fetchMock = (url) => {
+  const u = String(url);
+  let payload = { items: [], total: 0, page: 1, size: 50 };
+  if (u.includes('/api/google/status')) {
+    payload = { google: { configured: true, authorized: true, user_email: 'u@g.com' } };
+  } else if (u.includes('/google-open')) {
+    payload = {
+      reused: false,
+      session: {
+        id: 7,
+        orig_filename: '预算.xlsx',
+        edit_url: 'https://docs.google.com/spreadsheets/d/1/edit',
+        preview_url: 'https://docs.google.com/spreadsheets/d/1/preview',
+        google_kind_label: 'Google 表格'
+      },
+      export_formats: [{ ext: 'xlsx', label: 'Excel (.xlsx)' }],
+      default_export_ext: 'xlsx',
+      default_export_filename: '预算.xlsx',
+      download_ticket: 'gt1'
+    };
+  } else if (u.includes('/api/messages/101')) {
+    payload = { message: { id: 101, folder_id: 3, is_read: 1, subject: '测试信件101', from: { name: 'A', addr: 'a@ex.com' }, to: [], cc: [], bcc: [], attachments: [], media_token: 'mt101' } };
+  }
+  return Promise.resolve({
+    ok: true,
+    status: 200,
+    text: () => Promise.resolve(JSON.stringify(payload))
+  });
+};
 
 const ctx = {
   localStorage: { getItem: () => '', setItem: () => {}, removeItem: () => {} },
@@ -961,9 +987,84 @@ vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
   if (typeof win.FnmailGoogleOffice !== 'object' || typeof win.FnmailGoogleOffice.open !== 'function') {
     throw new Error('FnmailGoogleOffice API missing');
   }
+
+  // 5. 网易邮箱风格增强校验：首页总结标签页、自适应全宽侧栏隐藏、文件角标与精简预览头
+  ctx.activateWorkTab('mail');
+  if (doc.body.classList.contains('full-workspace')) {
+    throw new Error('Sidebar must remain visible on mail list tab');
+  }
+  ctx.openMessageInTab(101, '测试信件101');
+  if (doc.body.classList.contains('full-workspace')) {
+    throw new Error('Sidebar must remain visible on mail reader tab');
+  }
+  ctx.openHomeTab({ background: true });
+  const homeTab = win.FnmailTabs.findByKey('view:home');
+  if (!homeTab || homeTab.title !== '首页') {
+    throw new Error('Expected home summary tab');
+  }
+  ctx.activateWorkTab(homeTab.id);
+  if (!doc.body.classList.contains('full-workspace')) {
+    throw new Error('Sidebar must auto-hide on home summary tab');
+  }
+  const badge = win.FnmailPreview.badgeForName('报表.xlsx');
+  if (!badge || badge.text !== 'X' || badge.cls !== 'is-sheet') {
+    throw new Error('Unexpected badge for xlsx: ' + JSON.stringify(badge));
+  }
+  win.FnmailPreview.open({ name: '报表.xlsx', url: '/api/messages/9/parts/2?inline=1&_mt=t', downloadUrl: '/dl2' });
+  const xlsxTab = win.FnmailTabs.findByKey('preview:/api/messages/9/parts/2?inline=1&_mt=t');
+  if (!xlsxTab || !doc.body.classList.contains('full-workspace')) {
+    throw new Error('Sidebar must auto-hide on file preview tab');
+  }
+  if (!xlsxTab.panel.innerHTML.includes('preview-head') || xlsxTab.panel.innerHTML.includes('data-tab-close-self')) {
+    throw new Error('Preview tab must use slim preview-head without redundant inner close button');
+  }
+  win.FnmailTabs.close(xlsxTab.id);
+  const cmpTab = win.FnmailTabs.open({ icon: '✏️', title: '写邮件', cls: 'compose-tab', html: '<div>C</div>' });
+  if (!doc.body.classList.contains('full-workspace')) {
+    throw new Error('Sidebar must auto-hide on compose tab');
+  }
+  win.FnmailTabs.close(cmpTab.id);
+
+  // 6. 回归校验：云端编辑 -> 切回原邮件 -> 带附件回复，任意时刻仅允许一个面板可见（绝不各占一半），且各行为标签标题与图标独立清晰
+  const cssText = fs.readFileSync(%s, 'utf8');
+  if (!cssText.includes('.tab-panel:not(.is-active)') || !cssText.includes('display: none !important')) {
+    throw new Error('style.css must lock inactive .tab-panel with display: none !important');
+  }
+  const googleCssMatch = cssText.match(/\.google-office-tab\s*\{([^}]*)\}/);
+  if (googleCssMatch && /display\s*:\s*flex/i.test(googleCssMatch[1])) {
+    throw new Error('.google-office-tab must not declare display: flex (causes 50/50 split screen)');
+  }
+  const readerTab = win.FnmailTabs.findByKey('mail-read:101');
+  ctx.activateWorkTab(readerTab.id);
+  win.FnmailGoogleOffice.open({ messageId: 101, partIndex: 1, accountId: 1, name: '预算.xlsx' });
+  await new Promise((r) => setTimeout(r, 15));
+  const goTab = win.FnmailTabs.findByKey('google-office:101:1');
+  if (!goTab || goTab.title !== '云端编辑：预算.xlsx' || !goTab.panel.classList.contains('is-active')) {
+    throw new Error('Google Office tab should keep distinct title after renderWorkspace and become active');
+  }
+  if (readerTab.panel.style.display !== 'none' || !readerTab.panel.hidden) {
+    throw new Error('Reader tab panel must be strictly hidden when Google Office tab is active');
+  }
+  ctx.activateWorkTab(readerTab.id);
+  if (goTab.panel.style.display !== 'none' || !goTab.panel.hidden || !readerTab.panel.classList.contains('is-active')) {
+    throw new Error('Google Office tab panel must be strictly hidden when switching back to reader tab');
+  }
+  const replyOpened = ctx.openCompose({ mode: 'reply', accountId: 1, to: 'a@ex.com', subject: 'Re: 测试信件101' });
+  const replyTab = ctx.getWorkTab(replyOpened.id);
+  if (!replyTab || replyTab.title !== '回复：测试信件101' || replyTab.icon !== '↩️') {
+    throw new Error('Reply tab should have distinct title and icon: ' + JSON.stringify(replyTab && { title: replyTab.title, icon: replyTab.icon }));
+  }
+  if (readerTab.panel.style.display !== 'none' || goTab.panel.style.display !== 'none') {
+    throw new Error('Both reader and Google Office panels must be hidden when reply tab is active');
+  }
+  if (!ctx.workTabs.some((t) => t.id === readerTab.id) || !ctx.workTabs.some((t) => t.id === goTab.id)) {
+    throw new Error('Reader and Google Office tabs must remain open in parallel');
+  }
+  win.FnmailTabs.close(replyTab.id);
+  win.FnmailTabs.close(goTab.id);
   console.log('MULTITAB_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
-""" % (json.dumps(preview_js), json.dumps(app_js))
+""" % (json.dumps(preview_js), json.dumps(app_js), json.dumps(os.path.join(REPO_ROOT, "fnmail", "app", "www", "style.css")))
         out = subprocess.check_output(["node", "-e", script], text=True).strip()
         self.assertEqual(out, "MULTITAB_OK")
 

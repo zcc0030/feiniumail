@@ -123,6 +123,27 @@
     pptx: '📙'
   };
 
+  function badgeForKind(kind, name) {
+    if (kind === 'sheet') return { cls: 'is-sheet', text: 'X' };
+    if (kind === 'doc' || kind === 'docx') return { cls: 'is-doc', text: 'W' };
+    if (kind === 'ppt' || kind === 'pptx') return { cls: 'is-ppt', text: 'P' };
+    if (kind === 'pdf') return { cls: 'is-pdf', text: 'PDF' };
+    if (kind === 'image') return { cls: 'is-image', text: 'IMG' };
+    if (kind === 'media') return { cls: 'is-media', text: 'AV' };
+    if (kind === 'text') return { cls: 'is-text', text: 'TXT' };
+    var text = String(name || '');
+    var dot = text.lastIndexOf('.');
+    var ext = dot < 0 ? '' : text.slice(dot + 1).toLowerCase();
+    if (ext === 'zip' || ext === 'rar' || ext === '7z' || ext === 'tar' || ext === 'gz') {
+      return { cls: 'is-text', text: 'ZIP' };
+    }
+    return { cls: 'is-file', text: ext ? ext.slice(0, 4).toUpperCase() : 'FILE' };
+  }
+
+  function badgeForName(name) {
+    return badgeForKind(kindOf(name), name);
+  }
+
   function openPreview(info) {
     var name = info.name || '附件';
     var kind = kindOf(name);
@@ -149,9 +170,13 @@
       viewer = null;
     }
 
+    var badge = badgeForKind(kind, name);
     var canGoogle = !!(info && info.messageId && info.partIndex !== undefined && canGoogleOffice(name));
     var googleBtnHtml = canGoogle
-      ? '  <button class="btn small primary" data-act="google-office-edit">☁️ Google 在线编辑</button>'
+      ? '  <button class="btn small netease-outline" data-act="google-office-edit">☁️ Google 在线编辑</button>'
+      : '';
+    var sizeHtml = info && info.sizeText
+      ? '  <span class="preview-size">' + escHtml(info.sizeText) + '</span>'
       : '';
 
     var panel = null;
@@ -160,14 +185,16 @@
         key: tabKey,
         icon: KIND_ICONS[kind] || '📄',
         title: '预览：' + name,
+        tooltip: '本地在线预览：' + name,
         cls: 'preview-tab',
         html:
-          '<div class="work-page-head">' +
-          '  <h3 title="' + escHtml(name) + '">' + escHtml('预览：' + name) + '</h3>' +
+          '<div class="preview-head">' +
+          '  <span class="file-badge ' + badge.cls + '">' + escHtml(badge.text) + '</span>' +
+          '  <span class="preview-title" title="' + escHtml(name) + '">' + escHtml(name) + '</span>' +
+          sizeHtml +
           '  <div class="spacer"></div>' +
           googleBtnHtml +
-          '  <a class="btn small" href="' + escHtml(info.downloadUrl) + '">下载附件</a>' +
-          '  <button class="btn small ghost" data-tab-close-self="1">关闭标签</button>' +
+          '  <a class="btn small netease-outline" href="' + escHtml(info.downloadUrl) + '">⬇ 保存到本地</a>' +
           '</div>' +
           '<div class="preview-stage"></div>',
         onClose: cleanupViewer
@@ -178,8 +205,8 @@
         modalHeader('预览：' + name) +
         '<div class="preview-stage"></div>' +
         '<div class="modal-foot"><div class="spacer"></div>' +
-        (canGoogle ? '<button class="btn primary" data-act="google-office-edit">☁️ Google 在线编辑</button>' : '') +
-        '<a class="btn ghost" href="' + escHtml(info.downloadUrl) + '">下载</a>' +
+        (canGoogle ? '<button class="btn netease-outline" data-act="google-office-edit">☁️ Google 在线编辑</button>' : '') +
+        '<a class="btn netease-outline" href="' + escHtml(info.downloadUrl) + '">⬇ 保存到本地</a>' +
         '<button class="btn ghost" data-act="close-modal">关闭</button></div>',
         { wide: true, cls: 'preview', onClose: cleanupViewer }
       );
@@ -242,6 +269,7 @@
     canPreview: canPreview,
     canGoogleOffice: canGoogleOffice,
     kindOf: kindOf,
+    badgeForName: badgeForName,
     open: openPreview
   };
 })();
