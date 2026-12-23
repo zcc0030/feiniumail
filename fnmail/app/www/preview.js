@@ -59,6 +59,23 @@
     return dot < 0 ? false : !!GOOGLE_EXT_SET[text.slice(dot + 1).toLowerCase()];
   }
 
+  var WPS_EXT_SET = (function () {
+    var map = {};
+    [
+      'docx', 'doc', 'docm', 'dot', 'dotx', 'dotm', 'wps', 'wpt', 'odt', 'rtf', 'txt', 'md', 'markdown', 'html', 'htm', 'xml',
+      'xlsx', 'xls', 'xlsm', 'xltx', 'xlt', 'xltm', 'et', 'ett', 'ods', 'fods', 'csv', 'tsv',
+      'pptx', 'ppt', 'pptm', 'potx', 'pot', 'potm', 'ppsx', 'pps', 'ppsm', 'dps', 'dpt', 'odp',
+      'pdf', 'ofd', 'otl', 'dbt'
+    ].forEach(function (ext) { map[ext] = true; });
+    return map;
+  })();
+
+  function canWpsOffice(name) {
+    var text = String(name || '');
+    var dot = text.lastIndexOf('.');
+    return dot < 0 ? false : !!WPS_EXT_SET[text.slice(dot + 1).toLowerCase()];
+  }
+
   function escHtml(val) {
     return String(val === null || val === undefined ? '' : val)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -134,6 +151,10 @@
     var text = String(name || '');
     var dot = text.lastIndexOf('.');
     var ext = dot < 0 ? '' : text.slice(dot + 1).toLowerCase();
+    if (ext === 'wps' || ext === 'wpt' || ext === 'otl') return { cls: 'is-doc', text: 'W' };
+    if (ext === 'et' || ext === 'ett' || ext === 'dbt') return { cls: 'is-sheet', text: 'X' };
+    if (ext === 'dps' || ext === 'dpt') return { cls: 'is-ppt', text: 'P' };
+    if (ext === 'ofd') return { cls: 'is-pdf', text: 'OFD' };
     if (ext === 'zip' || ext === 'rar' || ext === '7z' || ext === 'tar' || ext === 'gz') {
       return { cls: 'is-text', text: 'ZIP' };
     }
@@ -171,9 +192,13 @@
     }
 
     var badge = badgeForKind(kind, name);
+    var canWps = !!(info && info.messageId && info.partIndex !== undefined && canWpsOffice(name));
     var canGoogle = !!(info && info.messageId && info.partIndex !== undefined && canGoogleOffice(name));
+    var wpsBtnHtml = canWps
+      ? '  <button class="btn small netease-outline" data-act="wps-office-edit">📄 金山文档</button>'
+      : '';
     var googleBtnHtml = canGoogle
-      ? '  <button class="btn small netease-outline" data-act="google-office-edit">☁️ Google 在线编辑</button>'
+      ? '  <button class="btn small netease-outline" data-act="google-office-edit">☁️ Google 编辑</button>'
       : '';
     var sizeHtml = info && info.sizeText
       ? '  <span class="preview-size">' + escHtml(info.sizeText) + '</span>'
@@ -193,6 +218,7 @@
           '  <span class="preview-title" title="' + escHtml(name) + '">' + escHtml(name) + '</span>' +
           sizeHtml +
           '  <div class="spacer"></div>' +
+          wpsBtnHtml +
           googleBtnHtml +
           '  <a class="btn small netease-outline" href="' + escHtml(info.downloadUrl) + '">⬇ 保存到本地</a>' +
           '</div>' +
@@ -205,11 +231,31 @@
         modalHeader('预览：' + name) +
         '<div class="preview-stage"></div>' +
         '<div class="modal-foot"><div class="spacer"></div>' +
-        (canGoogle ? '<button class="btn netease-outline" data-act="google-office-edit">☁️ Google 在线编辑</button>' : '') +
+        (canWps ? '<button class="btn netease-outline" data-act="wps-office-edit">📄 金山文档</button>' : '') +
+        (canGoogle ? '<button class="btn netease-outline" data-act="google-office-edit">☁️ Google 编辑</button>' : '') +
         '<a class="btn netease-outline" href="' + escHtml(info.downloadUrl) + '">⬇ 保存到本地</a>' +
         '<button class="btn ghost" data-act="close-modal">关闭</button></div>',
         { wide: true, cls: 'preview', onClose: cleanupViewer }
       );
+    }
+
+    if (canWps && panel) {
+      var wBtn = panel.querySelector('[data-act="wps-office-edit"]');
+      if (wBtn) {
+        wBtn.addEventListener('click', function () {
+          if (window.FnmailWpsOffice && typeof window.FnmailWpsOffice.open === 'function') {
+            window.FnmailWpsOffice.open({
+              messageId: info.messageId,
+              partIndex: info.partIndex,
+              accountId: info.accountId,
+              name: name,
+              msg: info.msg || null
+            });
+          } else if (typeof toast === 'function') {
+            toast('金山在线文档模块尚未就绪，请刷新页面重试', 'err');
+          }
+        });
+      }
     }
 
     if (canGoogle && panel) {
@@ -268,6 +314,7 @@
   window.FnmailPreview = {
     canPreview: canPreview,
     canGoogleOffice: canGoogleOffice,
+    canWpsOffice: canWpsOffice,
     kindOf: kindOf,
     badgeForName: badgeForName,
     open: openPreview

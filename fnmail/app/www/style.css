@@ -1134,6 +1134,11 @@ textarea.addr-box {
 }
 .attach-card-links a:hover,
 .attach-card-links button:hover { color: var(--brand-dark); text-decoration: underline; }
+.attach-card-links button.is-ready {
+  color: #0369a1;
+  font-weight: 600;
+}
+.attach-card-links button.is-ready:hover { color: #0c4a6e; }
 
 /* 附件操作弹窗 */
 .attach-target {
@@ -1739,6 +1744,41 @@ table.simple .nowrap { white-space: nowrap; }
 
 .google-office-tab {
   background: var(--bg);
+}
+.wps-jssdk-mount {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 480px;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+}
+.wps-jssdk-mount iframe { flex: 1; width: 100%; height: 100%; border: 0; }
+.wps-probe-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+  background: #eff6ff;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #1e3a8a;
+}
+.wps-probe-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+.wps-probe-row code {
+  background: #fff;
+  border: 1px solid #dbeafe;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 12px;
+  word-break: break-all;
 }
 .google-bar {
   flex: none;

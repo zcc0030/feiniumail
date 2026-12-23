@@ -44,9 +44,11 @@
 - **共享目录 `.eml` 标准落盘**：每封邮件均以独立的 RFC 5322 标准 `.eml` 文件落盘至飞牛应用共享目录（`应用文件 / fnmail / mailbox`，升级时自动平滑迁移旧版私有目录归档），在飞牛「文件管理」、SMB 挂载、RAID 冗余、定时快照与异地备份中直接可见、可独立导出。
 - **墓碑机制与防重复拉取**：内置 `synced_uids` 远端 UID 墓碑记录与只增不减的已读同步策略；普通删除先移入本地「已删除」回收站，移动或彻底删除后的邮件不会在后续定时收信中被重复拉回。
 
-### 3. 纯浏览器本地附件在线预览与 Google 在线 Office 套件（可选）
+### 3. 纯浏览器本地附件在线预览与在线 Office 套件（金山文档 / WPS & Google，可选）
 - **全格式本地渲染**：内置按需懒加载的 `Flyfish File Viewer` 渲染引擎（首屏零阻塞），无需在 NAS 上额外部署 Office 或 PDF 服务端套件，即可在浏览器本地直接预览 **PDF、Word（doc/docx）、Excel（xls/xlsx/ods/csv）、PowerPoint（ppt/pptx）、常见图片、音视频及代码/文本文件**。
-- **Google 在线 Office 套件（Docs / Sheets / Slides）**：支持在附件菜单或本地预览页一键上传并转换为 Google 在线文档进行预览与编辑（默认复用云端会话，支持新窗口完整编辑器与内嵌视图切换）；编辑完成后支持选择导出格式（`.docx` / `.xlsx` / `.pptx` / `.pdf` / `.odt` / `.ods` / `.odp` / `.csv` / `.tsv` / `.rtf` / `.txt`）**直接下载到本地**、**一键回复 / 回复全部 / 发新邮件（服务端暂存免 Base64 中转）** 或 **直接原子保存到飞牛共享目录（默认 `fnmail/mailbox/编辑保存`）**。
+- **金山在线文档 / WPS 三模式集成**：支持在「系统工具」按需切换——**模式一：个人版官方 Skill（推荐 · 免费免配置）**（基于官方开源 `kdocs-cli` / `kdocs-app/kdocs-skill`，面向普通 WPS 个人账号，无需 AppID / 回调地址 / 公网 IP / 商业高级版许可，支持浏览器一键登录与粘贴 Token）、**模式二：WPS 365 开放平台 OAuth**（对接 `open.wps.cn` v7 接口，需商业高级版租户权限，兼容旧版 v1）与 **模式三：WPS WebOffice 开放平台回调**（`solution.wps.cn`，文件直接存 NAS 本地，内置 `WPS-2` 签名校验、三阶段/单阶段保存、重命名、版本历史与 `fnmailprobe1` 探测文档）。支持 `.doc/.docx/.wps/.wpt/.xls/.xlsx/.et/.ett/.ppt/.pptx/.dps/.dpt/.pdf/.ofd/.csv/.txt/.rtf` 等格式。
+- **Google 在线 Office 套件（Docs / Sheets / Slides）**：支持在附件菜单或本地预览页一键上传并转换为 Google 在线文档进行预览与编辑（默认复用云端会话，支持新窗口完整编辑器与内嵌视图切换）。
+- **编辑回传闭环**：金山文档与 Google 两个套件入口在附件卡片和预览顶栏并列展示（自动高亮已就绪套件），编辑完成后均支持**直接下载到本地**、**一键回复 / 回复全部 / 发新邮件（服务端暂存免 Base64 中转）** 或 **直接原子保存到飞牛共享目录（默认 `fnmail/mailbox/编辑保存`）**。
 - **流式播放与宿主联动**：服务端支持 Gzip 静态资源缓存与 HTTP `Range`（`206 Partial Content`）分片流式响应；在飞牛桌面环境下，亦支持直接调起飞牛系统默认应用打开或在线编辑附件。
 
 ### 4. 纵深安全与隐私防护
@@ -166,7 +168,7 @@ python3 scripts/build_fpk.py --output fnmail.fpk
 
 ### 1. 数据安全与隐私承诺
 - **纯本地运行**：本软件不包含任何用户行为统计、崩溃遥测、广告代码或隐蔽外联逻辑。
-- **网络边界透明**：除主动连接您本人配置的收发信服务器（IMAP / POP3 / SMTP）、您在阅读某封具体邮件时手动点击「显示远程图片」，或您主动配置个人 OAuth 凭据并点击「用 Google 在线 Office 打开」外，本软件不会向任何外部服务器发起请求。
+- **网络边界透明**：除主动连接您本人配置的收发信服务器（IMAP / POP3 / SMTP）、您在阅读某封具体邮件时手动点击「显示远程图片」，或您主动启用并点击「金山在线文档 / Google 在线 Office」打开附件外，本软件不会向任何外部服务器发起请求。
 - **公网暴露建议**：若您需要将肥牛邮箱通过反向代理或端口映射暴露至公网访问，**强烈建议配置 HTTPS（TLS）加密传输并启用强访问口令**，同时定期备份您的 NAS 数据。
 
 ### 2. 贡献与安全问题反馈
@@ -195,7 +197,7 @@ python3 scripts/build_fpk.py --output fnmail.fpk
 ### Highlights
 - **Browser-Style Multi-Tab Workspace**: Browse your global message list while opening individual emails, multiple compose drafts, attachment previews, contacts, and account settings side by side in independent tabs without blocking or losing state.
 - **Standard `.eml` Shared-Folder Archiving**: Supports **IMAP** (with `UIDVALIDITY` tracking & folder mapping), **POP3**, and **SMTP** (`Reply-To` aware, Reply-All, dynamic signatures, `Bcc` header stripping, up to 100 MB attachments). Every message is saved as a standard `.eml` file under the fnOS shared folder (`fnmail/mailbox`) for effortless snapshot & backup integration, backed by `synced_uids` tombstones to prevent re-downloading deleted mail.
-- **100% Client-Side Attachment Preview**: On-demand lazy-loaded `Flyfish File Viewer` renders PDF, Word, Excel, PowerPoint, images, audio/video (with HTTP `Range` streaming), and source code/text directly in the browser without uploading files anywhere.
+- **100% Client-Side Attachment Preview & Optional Online Editing**: On-demand lazy-loaded `Flyfish File Viewer` renders PDF, Word, Excel, PowerPoint, images, audio/video (with HTTP `Range` streaming), and source code/text directly in the browser without uploading files anywhere. Optionally edit and round-trip attachments via **Kingsoft Docs / WPS** (Personal Skill `kdocs-cli`, WPS 365 OAuth, or WebOffice local NAS callback) or **Google Docs / Sheets / Slides**, with direct download, reply/compose staging, and atomic save to NAS.
 - **Defense-in-Depth Security**: Pure Python 3 standard-library backend (zero third-party Python dependencies), `scrypt` passcode authentication with brute-force rate limiting, CSRF protection, `HMAC-SHA256` authenticated credential encryption (`0600`), short-lived per-message media tickets (`_mt`), and strict dynamic `Content-Security-Policy` sandboxing.
 
 ### Installation & Build

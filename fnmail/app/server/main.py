@@ -34,9 +34,10 @@ import providers  # noqa: E402
 import repo  # noqa: E402
 import scheduler  # noqa: E402
 import security  # noqa: E402
+import wps_office  # noqa: E402
 
 APP_NAME = u"肥牛邮箱"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.4.2"
 COOKIE_NAME = "fnmail_session"
 # HTTP 请求体上限。写信时附件以 base64 随 JSON 提交，体积约为原始大小的 4/3，
 # 因此该值必须留出余量：100 MB 附件 -> 约 133 MB，此处取 150 MB。
@@ -184,6 +185,7 @@ class AppContext(object):
                         continue
             except OSError:
                 pass
+        wps_office.cleanup_temp_files(self, max_age=max_age * 7)
 
     # --- 初始化 ---
     def _load_secret(self):
@@ -533,6 +535,7 @@ def build_bootstrap(ctx):
         "groups": repo.list_groups(ctx),
         "providers": providers.PROVIDERS,
         "google": google_office.public_status(ctx),
+        "wps": wps_office.public_status(ctx),
         "sync": states,
         "now": int(time.time()),
     }
@@ -695,11 +698,11 @@ def parse_message_cached(ctx, row):
 ROUTES = []
 
 
-def route(method, pattern, auth=True, media_auth=False):
+def route(method, pattern, auth=True, media_auth=False, csrf=True):
     compiled = re.compile("^" + pattern + "$")
 
     def decorator(fn):
-        ROUTES.append((method, compiled, auth, media_auth, fn))
+        ROUTES.append((method, compiled, auth, media_auth, csrf, fn))
         return fn
 
     return decorator
@@ -1644,6 +1647,454 @@ def api_google_session_delete(ctx, req, params):
     req.send_json(res)
 
 
+# --------------------------------------------------------------------------- 金山在线文档 / WPS
+
+
+def _wps_oauth_html(ok, message):
+    import html as _html
+
+    safe_msg = _html.escape(str(message or ""))
+    title = u"金山文档授权成功" if ok else u"金山文档授权失败"
+    color = "#16a34a" if ok else "#dc2626"
+    payload_json = json.dumps({"type": "fnmail-wps-auth", "ok": bool(ok), "message": str(message or "")})
+    return (
+        u'<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>%s</title>'
+        u'<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;'
+        u'display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;'
+        u'background:#f5f7fb;color:#1f2937}.card{background:#fff;padding:28px 32px;border-radius:12px;'
+        u'box-shadow:0 8px 28px rgba(15,23,42,.08);max-width:440px;text-align:center}'
+        u'h2{margin:0 0 12px;color:%s}p{margin:0 0 18px;font-size:14px;line-height:1.6}'
+        u'button{border:0;background:#2563eb;color:#fff;padding:8px 18px;border-radius:8px;cursor:pointer}</style>'
+        u'</head><body><div class="card"><h2>%s</h2><p>%s</p>'
+        u'<button onclick="window.close()">关闭窗口</button></div>'
+        u'<script>try{if(window.opener){window.opener.postMessage(%s,window.location.origin);}}'
+        u'catch(e){}try{if(window.BroadcastChannel){var bc=new BroadcastChannel("fnmail-wps-auth");bc.postMessage(%s);bc.close();}}catch(e){}%s</script></body></html>'
+        % (
+            title,
+            color,
+            title,
+            safe_msg,
+            payload_json,
+            payload_json,
+            "setTimeout(function(){try{window.close();}catch(e){}},1200);" if ok else "",
+        )
+    ).encode("utf-8")
+
+
+def _req_origin_url(req):
+    proto = (req.handler.headers.get("X-Forwarded-Proto") or "http").split(",", 1)[0].strip() or "http"
+    host = (req.handler.headers.get("X-Forwarded-Host") or req.handler.headers.get("Host") or "").split(",", 1)[0].strip()
+    return "%s://%s" % (proto, host) if host else ""
+
+
+def _wps_cb_error(req, exc):
+    code = getattr(exc, "code", None)
+    if code is None:
+        code = 40004 if exc.status == 404 else (40003 if exc.status == 403 else 40005)
+    req.send_json({"code": int(code), "message": exc.message}, status=exc.status)
+
+
+def _wps_verify_cb(ctx, req):
+    headers = {k: v for k, v in req.handler.headers.items()}
+    wps_office.verify_weboffice_signature(ctx, req.method, req.handler.path, headers, req.body)
+
+
+@route("GET", r"/api/wps/status")
+def api_wps_status(ctx, req, params):
+    req.send_json({"wps": wps_office.public_status(ctx)})
+
+
+@route("POST", r"/api/wps/config")
+def api_wps_config(ctx, req, params):
+    payload = req.json()
+    try:
+        status = wps_office.save_config(ctx, payload)
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "wps", u"已更新金山在线文档配置（模式：%s）" % status.get("mode"))
+    req.send_json({"ok": True, "wps": status})
+
+
+@route("POST", r"/api/wps/disconnect")
+def api_wps_disconnect(ctx, req, params):
+    payload = req.json() if req.body else {}
+    target_mode = (payload or {}).get("mode") or ""
+    status = wps_office.disconnect(ctx, mode=target_mode)
+    ctx.log("info", "wps", u"已断开金山文档授权（%s）" % (target_mode or "all"))
+    req.send_json({"ok": True, "wps": status})
+
+
+@route("POST", r"/api/wps/personal/cli/install")
+def api_wps_personal_cli_install(ctx, req, params):
+    payload = req.json() if req.body else {}
+    force = bool((payload or {}).get("force"))
+    try:
+        cli_path = wps_office.ensure_kdocs_cli(ctx, force=force)
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "wps", u"已安装官方 kdocs-cli 组件：%s" % os.path.basename(cli_path))
+    req.send_json({"ok": True, "cli_path": os.path.basename(cli_path), "wps": wps_office.public_status(ctx)})
+
+
+@route("POST", r"/api/wps/personal/login/start")
+def api_wps_personal_login_start(ctx, req, params):
+    try:
+        res = wps_office.start_personal_browser_login(ctx)
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "wps", u"已发起金山文档个人版浏览器登录")
+    req.send_json(res)
+
+
+@route("POST", r"/api/wps/personal/login/poll")
+def api_wps_personal_login_poll(ctx, req, params):
+    try:
+        res = wps_office.poll_personal_browser_login(ctx)
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    if res.get("status") == "authorized":
+        ctx.log("info", "wps", u"金山文档个人版浏览器登录绑定成功：%s" % ((res.get("wps") or {}).get("personal_user_name") or ""))
+    req.send_json(res)
+
+
+@route("POST", r"/api/wps/personal/token")
+def api_wps_personal_token(ctx, req, params):
+    payload = req.json()
+    try:
+        status = wps_office.save_personal_skill_token(ctx, payload)
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "wps", u"金山文档个人版 Token / 高级参数已更新：%s" % (status.get("personal_user_name") or ""))
+    req.send_json({"ok": True, "wps": status})
+
+
+@route("POST", r"/api/wps/oauth/web/start")
+def api_wps_web_start(ctx, req, params):
+    payload = req.json()
+    try:
+        res = wps_office.build_web_auth_url(ctx, payload.get("redirect_uri") or "")
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("POST", r"/api/wps/oauth/web/exchange")
+def api_wps_web_exchange(ctx, req, params):
+    payload = req.json()
+    try:
+        status = wps_office.exchange_auth_code(
+            ctx,
+            payload.get("code_or_url") or payload.get("code") or "",
+            redirect_uri=payload.get("redirect_uri") or "",
+            state=payload.get("state") or "",
+            verify_state=bool(payload.get("verify_state", True)),
+        )
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "wps", u"金山文档授权码绑定成功：%s" % (status.get("user_name") or ""))
+    req.send_json({"ok": True, "wps": status})
+
+
+@route("GET", r"/api/wps/oauth/callback", auth=False)
+def api_wps_oauth_callback(ctx, req, params):
+    err = req.param("error") or ""
+    if err:
+        req.handler.send_bytes(_wps_oauth_html(False, u"金山文档授权未完成：%s" % err), "text/html; charset=utf-8", 400)
+        return
+    code = req.param("code") or ""
+    state = req.param("state") or ""
+    redirect_uri = "%s/api/wps/oauth/callback" % _req_origin_url(req)
+    try:
+        status = wps_office.exchange_auth_code(
+            ctx, code, redirect_uri=redirect_uri, state=state, verify_state=True, from_callback=True
+        )
+    except wps_office.WpsOfficeError as exc:
+        req.handler.send_bytes(_wps_oauth_html(False, exc.message), "text/html; charset=utf-8", 400)
+        return
+    name_label = status.get("user_name") or u"金山文档账号"
+    ctx.log("info", "wps", u"金山文档 OAuth 回调授权成功：%s" % name_label)
+    req.handler.send_bytes(
+        _wps_oauth_html(True, u"已成功绑定 %s，正在返回肥牛邮箱…" % name_label),
+        "text/html; charset=utf-8",
+        200,
+    )
+
+
+@route("POST", r"/api/messages/(?P<message_id>\d+)/parts/(?P<index>\d+)/wps-open")
+def api_wps_open_part(ctx, req, params):
+    payload = req.json()
+    try:
+        res = wps_office.open_or_create_session(
+            ctx,
+            int(params["message_id"]),
+            int(params["index"]),
+            force_new=bool(payload.get("force_new")),
+        )
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("GET", r"/api/wps/sessions/(?P<session_id>\d+)")
+def api_wps_session_get(ctx, req, params):
+    try:
+        res = wps_office.get_session_detail(ctx, int(params["session_id"]), check_remote=(req.param("sync") == "1"))
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("GET", r"/api/wps/sessions/(?P<session_id>\d+)/download", auth=False)
+def api_wps_session_download(ctx, req, params):
+    sid = int(params["session_id"])
+    authed = bool(req.token and ctx.check_token(req.token))
+    if not authed:
+        wt = (req.param("_wt") or "").strip()
+        authed = bool(wt and ctx.check_action_ticket(wt, "wps_dl", str(sid)))
+    if not authed:
+        raise ApiError(u"登录状态已失效或下载凭证无效", 401)
+    try:
+        raw, out_name, out_mime = wps_office.export_session_file(
+            ctx,
+            sid,
+            export_ext=req.param("format") or "",
+            custom_filename=req.param("filename") or "",
+        )
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.handler.send_bytes(
+        raw,
+        out_mime or "application/octet-stream",
+        extra_headers={
+            "Content-Disposition": content_disposition(out_name, inline=False),
+            "Content-Security-Policy": PART_SANDBOX_CSP,
+        },
+    )
+
+
+@route("POST", r"/api/wps/sessions/(?P<session_id>\d+)/stage-mail")
+def api_wps_session_stage_mail(ctx, req, params):
+    payload = req.json()
+    try:
+        res = wps_office.stage_session_for_mail(
+            ctx,
+            int(params["session_id"]),
+            export_ext=payload.get("format") or "",
+            custom_filename=payload.get("filename") or "",
+        )
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+@route("POST", r"/api/wps/sessions/(?P<session_id>\d+)/save-nas")
+def api_wps_session_save_nas(ctx, req, params):
+    payload = req.json()
+    try:
+        res = wps_office.save_session_to_nas(
+            ctx,
+            int(params["session_id"]),
+            export_ext=payload.get("format") or "",
+            subfolder=payload.get("subfolder") or "",
+            custom_filename=payload.get("filename") or "",
+            overwrite=bool(payload.get("overwrite")),
+        )
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    ctx.log("info", "wps", u"已将金山在线文档保存到 NAS：%s" % res.get("rel_path"))
+    req.send_json(res)
+
+
+@route("DELETE", r"/api/wps/sessions/(?P<session_id>\d+)")
+def api_wps_session_delete(ctx, req, params):
+    try:
+        res = wps_office.delete_session(ctx, int(params["session_id"]))
+    except wps_office.WpsOfficeError as exc:
+        raise ApiError(exc.message, exc.status)
+    req.send_json(res)
+
+
+# --- WPS WebOffice v3 回调协议（服务端直连，以 WPS-2 签名或签名票据鉴权） ---
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)", auth=False, csrf=False)
+def api_wps_cb_file_info(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        payload, status = wps_office.cb_file_info(ctx, params["file_id"])
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/download", auth=False, csrf=False)
+def api_wps_cb_file_download(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        payload, status = wps_office.cb_file_download(ctx, params["file_id"], req_base_url=_req_origin_url(req))
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/permission", auth=False, csrf=False)
+def api_wps_cb_file_permission(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        payload, status = wps_office.cb_file_permission(ctx, params["file_id"])
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/users", auth=False, csrf=False)
+def api_wps_cb_users(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        user_ids = req.query.get("user_ids") or []
+        payload, status = wps_office.cb_users(ctx, user_ids)
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/upload/prepare", auth=False, csrf=False)
+def api_wps_cb_upload_prepare(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        payload, status = wps_office.cb_upload_prepare(ctx, params["file_id"])
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("POST", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/upload/address", auth=False, csrf=False)
+def api_wps_cb_upload_address(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        body_obj = req.json()
+        payload, status = wps_office.cb_upload_address(ctx, params["file_id"], body_obj, req_base_url=_req_origin_url(req))
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("POST", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/upload/complete", auth=False, csrf=False)
+def api_wps_cb_upload_complete(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        body_obj = req.json()
+        payload, status = wps_office.cb_upload_complete(ctx, params["file_id"], body_obj)
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("POST", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/upload", auth=False, csrf=False)
+def api_wps_cb_upload_single(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        ctype = req.handler.headers.get("Content-Type") or ""
+        payload, status = wps_office.cb_upload_single_phase(ctx, params["file_id"], ctype, req.body)
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("PUT", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/name", auth=False, csrf=False)
+def api_wps_cb_rename(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        body_obj = req.json()
+        payload, status = wps_office.cb_rename(ctx, params["file_id"], body_obj)
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/versions", auth=False, csrf=False)
+def api_wps_cb_versions(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        payload, status = wps_office.cb_versions(ctx, params["file_id"])
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/versions/(?P<version>\d+)", auth=False, csrf=False)
+def api_wps_cb_version_info(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        payload, status = wps_office.cb_version_info(ctx, params["file_id"], int(params["version"]))
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("GET", r"/api/wps/weboffice/v3/3rd/files/(?P<file_id>[A-Za-z0-9]+)/versions/(?P<version>\d+)/download", auth=False, csrf=False)
+def api_wps_cb_version_download(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+        payload, status = wps_office.cb_version_download(ctx, params["file_id"], int(params["version"]), req_base_url=_req_origin_url(req))
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
+@route("POST", r"/api/wps/weboffice/v3/3rd/notify", auth=False, csrf=False)
+def api_wps_cb_notify(ctx, req, params):
+    try:
+        _wps_verify_cb(ctx, req)
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json({"code": 0, "message": ""})
+
+
+@route("GET", r"/api/wps/weboffice/raw/(?P<file_id>[A-Za-z0-9]+)", auth=False, csrf=False)
+def api_wps_cb_raw_download(ctx, req, params):
+    ver_str = (req.param("version") or "").strip()
+    version = int(ver_str) if ver_str.isdigit() else None
+    ticket = (req.param("_wt") or "").strip()
+    try:
+        raw, fname, mime = wps_office.cb_raw_download(ctx, params["file_id"], ticket, version=version)
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.handler.send_bytes(
+        raw,
+        mime or "application/octet-stream",
+        extra_headers={
+            "Content-Disposition": content_disposition(fname, inline=False),
+            "Content-Security-Policy": PART_SANDBOX_CSP,
+        },
+    )
+
+
+@route("PUT", r"/api/wps/weboffice/put/(?P<file_id>[A-Za-z0-9]+)/(?P<upload_token>[0-9a-f]+)", auth=False, csrf=False)
+def api_wps_cb_put_binary(ctx, req, params):
+    ticket = (req.param("_wt") or "").strip()
+    try:
+        payload, status = wps_office.cb_put_binary(ctx, params["file_id"], params["upload_token"], ticket, req.body)
+    except wps_office.WpsOfficeError as exc:
+        _wps_cb_error(req, exc)
+        return
+    req.send_json(payload, status=status)
+
+
 # --------------------------------------------------------------------------- HTTP
 
 
@@ -1829,14 +2280,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_api(self, ctx, method, path, query, body, token):
         allowed = []
-        for route_method, pattern, needs_auth, media_auth, handler in ROUTES:
+        for route_method, pattern, needs_auth, media_auth, csrf, handler in ROUTES:
             match = pattern.match(path)
             if not match:
                 continue
             if route_method != method:
                 allowed.append(route_method)
                 continue
-            if method in ("POST", "PUT", "DELETE"):
+            if csrf and method in ("POST", "PUT", "DELETE"):
                 ok_csrf, csrf_msg = self._check_csrf()
                 if not ok_csrf:
                     self._send_error(csrf_msg, 403)

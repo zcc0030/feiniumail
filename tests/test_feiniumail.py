@@ -822,7 +822,8 @@ function makeEl(tag, id) {
       if (sel === '#listPane') return byId.listPane;
       if (sel === '.preview-stage' || sel === '.read-body' || sel === '.reader-tab-head' ||
           sel === '.editor-toolbar' || sel === '.google-stage' || sel === '.google-bar' ||
-          sel.startsWith('[data-cmp-el=') || sel.startsWith('[data-tbl-el=')) {
+          sel.startsWith('[data-cmp-el=') || sel.startsWith('[data-tbl-el=') ||
+          sel.startsWith('[data-wo-el=')) {
         const node = makeEl('div');
         node.parentNode = this;
         return node;
@@ -874,6 +875,29 @@ const fetchMock = (url) => {
   let payload = { items: [], total: 0, page: 1, size: 50 };
   if (u.includes('/api/google/status')) {
     payload = { google: { configured: true, authorized: true, user_email: 'u@g.com' } };
+  } else if (u.includes('/api/wps/status')) {
+    payload = { wps: { mode: 'kdocs', configured: true, ready: true, authorized: true, user_name: 'WPS用户' } };
+  } else if (u.includes('/wps-open')) {
+    payload = {
+      reused: false,
+      mode: 'kdocs',
+      session: {
+        id: 9,
+        mode: 'kdocs',
+        orig_filename: '预算.xlsx',
+        cur_filename: '预算.xlsx',
+        edit_url: 'https://www.kdocs.cn/l/abc',
+        preview_url: 'https://www.kdocs.cn/l/abc',
+        wps_kind: 's',
+        wps_kind_label: '金山表格 (Spreadsheet)',
+        wps_icon: '📗',
+        version: 1
+      },
+      export_formats: [{ ext: 'xlsx', label: 'Excel 表格 (.xlsx)' }],
+      default_export_ext: 'xlsx',
+      default_export_filename: '预算.xlsx',
+      download_ticket: 'wt1'
+    };
   } else if (u.includes('/google-open')) {
     payload = {
       reused: false,
@@ -1060,7 +1084,37 @@ vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
   if (!ctx.workTabs.some((t) => t.id === readerTab.id) || !ctx.workTabs.some((t) => t.id === goTab.id)) {
     throw new Error('Reader and Google Office tabs must remain open in parallel');
   }
+  if (!win.FnmailPreview.canWpsOffice('季度方案.wps') ||
+      !win.FnmailPreview.canWpsOffice('明细.et') ||
+      !win.FnmailPreview.canWpsOffice('预算.xlsx') ||
+      !win.FnmailPreview.canWpsOffice('板式.ofd') ||
+      win.FnmailPreview.canWpsOffice('photo.png')) {
+    throw new Error('canWpsOffice extension detection failed');
+  }
+  const wpsBadge = win.FnmailPreview.badgeForName('季度方案.wps');
+  const ofdBadge = win.FnmailPreview.badgeForName('板式.ofd');
+  if (!wpsBadge || wpsBadge.text !== 'W' || !ofdBadge || ofdBadge.text !== 'OFD') {
+    throw new Error('Unexpected WPS badges: ' + JSON.stringify({ wpsBadge, ofdBadge }));
+  }
+  const wpsCssMatch = cssText.match(/\.wps-office-tab\s*\{([^}]*)\}/);
+  if (wpsCssMatch && /display\s*:\s*flex/i.test(wpsCssMatch[1])) {
+    throw new Error('.wps-office-tab must not declare display: flex (causes 50/50 split screen)');
+  }
+  if (typeof win.FnmailWpsOffice !== 'object' || typeof win.FnmailWpsOffice.open !== 'function') {
+    throw new Error('FnmailWpsOffice API missing');
+  }
   win.FnmailTabs.close(replyTab.id);
+  win.FnmailWpsOffice.open({ messageId: 101, partIndex: 1, accountId: 1, name: '预算.xlsx' });
+  await new Promise((r) => setTimeout(r, 15));
+  const wpsTab = win.FnmailTabs.findByKey('wps-office:101:1');
+  if (!wpsTab || wpsTab.title !== '金山文档：预算.xlsx' || !wpsTab.panel.classList.contains('is-active')) {
+    throw new Error('WPS Office tab should have title 金山文档：预算.xlsx and become active: ' + JSON.stringify(wpsTab && wpsTab.title));
+  }
+  if (readerTab.panel.style.display !== 'none' || !readerTab.panel.hidden ||
+      goTab.panel.style.display !== 'none' || !goTab.panel.hidden) {
+    throw new Error('Reader and Google Office panels must stay hidden when WPS Office tab is active');
+  }
+  win.FnmailTabs.close(wpsTab.id);
   win.FnmailTabs.close(goTab.id);
   console.log('MULTITAB_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -1804,6 +1858,986 @@ class TestGoogleOfficeIntegration(unittest.TestCase):
             self.assertIn("gfile-1", deleted_ids)
             st_after, _, _ = self._req("GET", "/api/google/sessions/%d" % session_id)
             self.assertEqual(st_after, 404)
+
+
+class TestWpsOfficeIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="fnmail_wps_")
+        self.ctx = make_test_context(self.tmp)
+        self.ctx.set_password("testpass123")
+        self.ctx.sync_manager = mock.Mock()
+        self.ctx.sync_manager.state.return_value = {}
+
+        class BoundHandler(server_main.Handler):
+            pass
+
+        BoundHandler.ctx = self.ctx
+        self.server = server_main.ThreadingHTTPServer(("127.0.0.1", 0), BoundHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.token = self.ctx.issue_token()
+
+        self.acc_id = repo.create_account(
+            self.ctx,
+            {
+                "name": "测试账号",
+                "email": "me@example.com",
+                "protocol": "imap",
+                "in_host": "imap.example.com",
+                "out_host": "smtp.example.com",
+                "in_password": "pw",
+            },
+        )
+        from email.mime.base import MIMEBase
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        from email import encoders
+
+        msg = MIMEMultipart("mixed")
+        msg["From"] = "Alice <alice@example.com>"
+        msg["To"] = "me@example.com"
+        msg["Subject"] = "金山文档测试邮件"
+        msg["Message-ID"] = "<wps-test-1@example.com>"
+        msg.attach(MIMEText("请查收并修订附件。", "plain", "utf-8"))
+
+        doc_part = MIMEBase("application", "vnd.openxmlformats-officedocument.wordprocessingml.document")
+        doc_part.set_payload(b"ORIG_DOCX_BYTES")
+        encoders.encode_base64(doc_part)
+        doc_part.add_header("Content-Disposition", "attachment", filename="report.docx")
+        msg.attach(doc_part)
+
+        xls_part = MIMEBase("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        xls_part.set_payload(b"ORIG_XLSX_BYTES")
+        encoders.encode_base64(xls_part)
+        xls_part.add_header("Content-Disposition", "attachment", filename="budget.xlsx")
+        msg.attach(xls_part)
+
+        inbox = repo.find_folder(self.ctx, self.acc_id, kind="inbox")
+        raw_msg = msg.as_bytes()
+        parsed_msg = mailparser.parse_message(raw_msg)
+        self.msg_id, _ = repo.store_message(self.ctx, self.acc_id, inbox["id"], "inbox", "w1", parsed_msg, raw_msg)
+        detail = server_main.message_detail(self.ctx, self.msg_id)
+        by_name = {a["filename"]: a["part_index"] for a in detail["attachments"]}
+        self.docx_idx = by_name["report.docx"]
+        self.xlsx_idx = by_name["budget.xlsx"]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.ctx.db.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _req(self, method, path, body=None, auth=True, headers=None, raw_resp=False):
+        import urllib.error
+        import urllib.request
+
+        req_headers = {"X-Requested-With": "FeiniuMail"}
+        if auth:
+            req_headers["Authorization"] = "Bearer " + self.token
+        data = None
+        if body is not None:
+            req_headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        if headers:
+            req_headers.update(headers)
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d%s" % (self.port, path), data=data, headers=req_headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                if raw_resp:
+                    return resp.status, hdrs, raw
+                return resp.status, hdrs, json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            hdrs = {k.lower(): v for k, v in exc.headers.items()}
+            if raw_resp:
+                return exc.code, hdrs, raw
+            return exc.code, hdrs, json.loads(raw.decode("utf-8")) if raw else {}
+
+    def _raw_url_get(self, full_url):
+        import urllib.error
+        import urllib.request
+
+        req = urllib.request.Request(full_url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+
+    def _wps_cb_req(
+        self,
+        method,
+        path,
+        body_bytes=b"",
+        content_type="",
+        app_id="wo-app-1",
+        app_secret="WO_TOP_SECRET",
+        bad_sig=False,
+    ):
+        import email.utils
+        import hashlib
+        import urllib.error
+        import urllib.request
+
+        date_hdr = email.utils.formatdate(usegmt=True)
+        if body_bytes:
+            md5_hdr = hashlib.md5(body_bytes).hexdigest().lower()
+        else:
+            md5_hdr = hashlib.md5(path.encode("utf-8")).hexdigest().lower()
+        sig_ctype = content_type if method.upper() != "GET" else ""
+        sig = hashlib.sha1((app_secret + md5_hdr + sig_ctype + date_hdr).encode("utf-8")).hexdigest().lower()
+        if bad_sig:
+            sig = "0" * 40
+
+        headers = {
+            "Date": date_hdr,
+            "Content-Md5": md5_hdr,
+            "Authorization": "WPS-2:%s:%s" % (app_id, sig),
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+
+        data = body_bytes if body_bytes else None
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d%s" % (self.port, path),
+            data=data,
+            headers=headers,
+            method=method.upper(),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+                return resp.status, json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            return exc.code, json.loads(raw.decode("utf-8")) if raw else {}
+
+    def test_wps365_v7_oauth_refresh_kso1_open_export_stage_save_nas_and_delete(self):
+        import hashlib
+        import hmac
+        import mailsend
+        import wps_office
+
+        # 1. 保存默认 v7 配置，验证旧版 1.4.0 scopes 自动迁移且不包含 kso.user_base.read，AppKey 加密存储
+        st_cfg, _, cfg_res = self._req(
+            "POST",
+            "/api/wps/config",
+            body={
+                "mode": "kdocs",
+                "kdocs_app_id": "AK2026TEST",
+                "kdocs_app_key": "WPS365_SECRET",
+                "kdocs_scopes": wps_office.LEGACY_KDOCS_SCOPES,
+                "kdocs_redirect_uri": "http://192.168.50.177:7300/api/wps/oauth/callback",
+            },
+        )
+        self.assertEqual(st_cfg, 200)
+        self.assertEqual(cfg_res["wps"]["kdocs_api_version"], "v7")
+        self.assertEqual(cfg_res["wps"]["kdocs_scopes"], "kso.drive.readwrite,kso.file.readwrite")
+        self.assertNotIn("kso.user_base.read", cfg_res["wps"]["kdocs_scopes"])
+        self.assertEqual(cfg_res["wps"]["kdocs_redirect_uri"], "http://192.168.50.177:7300/api/wps/oauth/callback")
+        self.assertTrue(cfg_res["wps"]["configured"])
+        self.assertTrue(cfg_res["wps"]["has_kdocs_app_key"])
+        self.assertNotIn("WPS365_SECRET", json.dumps(cfg_res))
+
+        raw_meta = self.ctx.db.meta_get(wps_office.CONFIG_META_KEY)
+        self.assertNotIn("WPS365_SECRET", raw_meta)
+        self.assertIn("v1$", raw_meta)
+
+        st_boot, _, boot = self._req("GET", "/api/bootstrap")
+        self.assertEqual(st_boot, 200)
+        self.assertIn("wps", boot)
+        self.assertNotIn("WPS365_SECRET", json.dumps(boot))
+
+        # 验证已存放在数据库中的旧 1.4.0 config 读取时也会自动迁移 scopes
+        legacy_raw = json.loads(raw_meta)
+        legacy_raw.pop("kdocs_api_version", None)
+        legacy_raw["kdocs_scopes"] = wps_office.LEGACY_KDOCS_SCOPES
+        self.ctx.db.meta_set(wps_office.CONFIG_META_KEY, json.dumps(legacy_raw))
+        self.assertEqual(wps_office.get_config(self.ctx)["kdocs_api_version"], "v7")
+        self.assertEqual(wps_office.get_config(self.ctx)["kdocs_scopes"], "kso.drive.readwrite,kso.file.readwrite")
+
+        uploaded_blobs = []
+        deleted_refs = []
+        token_requests = []
+        kso_state = {"require_sign": True, "signed_ok": 0}
+        meta_calls = {"n": 0}
+
+        def fake_http(ctx, method, url, headers=None, data=None, timeout=45):
+            hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+            if url == wps_office.WPS365_TOKEN_URL and method == "POST":
+                self.assertEqual(hdrs.get("content-type"), "application/x-www-form-urlencoded")
+                form = urllib.parse.parse_qs((data or b"").decode("utf-8"))
+                token_requests.append(form)
+                gt = (form.get("grant_type") or [""])[0]
+                if gt == "authorization_code":
+                    self.assertEqual((form.get("client_id") or [""])[0], "AK2026TEST")
+                    self.assertEqual((form.get("client_secret") or [""])[0], "WPS365_SECRET")
+                    self.assertTrue((form.get("redirect_uri") or [""])[0])
+                    return 200, {}, json.dumps({
+                        "access_token": "v7-acc-1",
+                        "refresh_token": "v7-ref-1",
+                        "expires_in": 7200,
+                        "token_type": "bearer",
+                    }).encode("utf-8")
+                if gt == "refresh_token":
+                    self.assertEqual((form.get("refresh_token") or [""])[0], "v7-ref-1")
+                    return 200, {}, json.dumps({
+                        "access_token": "v7-acc-refreshed",
+                        "refresh_token": "v7-ref-2",
+                        "expires_in": 7200,
+                        "token_type": "bearer",
+                    }).encode("utf-8")
+                raise AssertionError("Unexpected grant_type: %s" % gt)
+
+            if url.startswith(wps_office.WPS365_API_BASE + "/"):
+                if kso_state["require_sign"] and "x-kso-authorization" not in hdrs:
+                    return 401, {}, json.dumps({"code": 401000001, "msg": "missing KSO-1 signature"}).encode("utf-8")
+                if "x-kso-authorization" in hdrs:
+                    parsed = urllib.parse.urlparse(url)
+                    uri = parsed.path + (("?" + parsed.query) if parsed.query else "")
+                    kso_date = hdrs["x-kso-date"]
+                    ctype = hdrs.get("content-type", "")
+                    body_sha = hashlib.sha256(data).hexdigest().lower() if data else ""
+                    sign_raw = "KSO-1" + method.upper() + uri + ctype + kso_date + body_sha
+                    expected = hmac.new(b"WPS365_SECRET", sign_raw.encode("utf-8"), hashlib.sha256).hexdigest().lower()
+                    self.assertEqual(hdrs["x-kso-authorization"], "KSO-1 AK2026TEST:" + expected)
+                    kso_state["signed_ok"] += 1
+
+                if method == "GET" and "/v7/drives?allotee_type=user" in url:
+                    return 200, {}, json.dumps({
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {
+                                    "id": "drv-101",
+                                    "name": "我的云文档",
+                                    "allotee_type": "user",
+                                    "allotee_id": "uid-888",
+                                    "created_by": {"id": "uid-888", "name": "肥牛测试用户"},
+                                }
+                            ]
+                        },
+                    }).encode("utf-8")
+                if method == "POST" and url.endswith("/v7/drives/drv-101/files/0/request_upload"):
+                    req_obj = json.loads((data or b"{}").decode("utf-8"))
+                    self.assertEqual(req_obj["name"], "report.docx")
+                    self.assertEqual(req_obj["hashes"][0]["type"], "sha256")
+                    self.assertEqual(req_obj["parent_path"], [u"FeiniuMail 在线编辑"])
+                    return 200, {}, json.dumps({
+                        "code": 0,
+                        "data": {
+                            "upload_id": "up-123",
+                            "store_request": {
+                                "method": "PUT",
+                                "url": "https://obs.kdocs.cn/upload/up-123",
+                                "headers": [{"name": "X-Store-Token", "value": "tok-abc"}],
+                            },
+                        },
+                    }).encode("utf-8")
+                if method == "POST" and url.endswith("/v7/drives/drv-101/files/0/commit_upload"):
+                    c_obj = json.loads((data or b"{}").decode("utf-8"))
+                    self.assertEqual(c_obj["upload_id"], "up-123")
+                    return 200, {}, json.dumps({
+                        "code": 0,
+                        "data": {
+                            "id": "fid-900",
+                            "drive_id": "drv-101",
+                            "link_id": "lnk900",
+                            "link_url": "https://www.kdocs.cn/l/lnk900",
+                        },
+                    }).encode("utf-8")
+                if method == "GET" and "/v7/drives/drv-101/files/fid-900/meta" in url:
+                    meta_calls["n"] += 1
+                    return 200, {}, json.dumps({
+                        "code": 0,
+                        "data": {
+                            "id": "fid-900",
+                            "drive_id": "drv-101",
+                            "link_id": "lnk900",
+                            "link_url": "https://www.kdocs.cn/l/lnk900",
+                        },
+                    }).encode("utf-8")
+                if method == "GET" and url.endswith("/v7/drives/drv-101/files/fid-900/download"):
+                    return 200, {}, json.dumps({
+                        "code": 0,
+                        "data": {"url": "https://storage.kdocs.cn/v7/edited.docx"},
+                    }).encode("utf-8")
+                if method == "POST" and url.endswith("/v7/drives/drv-101/files/fid-900/delete"):
+                    deleted_refs.append("drv-101:fid-900")
+                    return 200, {}, json.dumps({"code": 0}).encode("utf-8")
+
+            if method == "PUT" and url == "https://obs.kdocs.cn/upload/up-123":
+                self.assertEqual(hdrs.get("x-store-token"), "tok-abc")
+                uploaded_blobs.append(data or b"")
+                return 200, {}, b""
+            if method == "GET" and url == "https://storage.kdocs.cn/v7/edited.docx":
+                return 200, {}, b"WPS365_EDITED_DOCX"
+            raise AssertionError("Unexpected WPS v7 mock URL: %s %s" % (method, url))
+
+        with mock.patch.object(wps_office, "_http_request", side_effect=fake_http):
+            # 2. OAuth2 start -> openapi.wps.cn/oauth2/auth
+            st_start, _, s_info = self._req(
+                "POST", "/api/wps/oauth/web/start", body={"redirect_uri": "http://127.0.0.1"}
+            )
+            self.assertEqual(st_start, 200)
+            self.assertIn("https://openapi.wps.cn/oauth2/auth?", s_info["auth_url"])
+            parsed_auth = urllib.parse.parse_qs(urllib.parse.urlparse(s_info["auth_url"]).query)
+            self.assertEqual(parsed_auth["response_type"], ["code"])
+            self.assertEqual(parsed_auth["client_id"], ["AK2026TEST"])
+            self.assertEqual(parsed_auth["scope"], ["kso.drive.readwrite,kso.file.readwrite"])
+            self.assertEqual(parsed_auth["redirect_uri"], ["http://127.0.0.1"])
+
+            # 伪造 state 必须被拒绝
+            st_bad, _, _ = self._req(
+                "POST",
+                "/api/wps/oauth/web/exchange",
+                body={
+                    "code_or_url": "http://127.0.0.1/?state=forged.sig&code=abc",
+                    "redirect_uri": "http://127.0.0.1",
+                    "verify_state": True,
+                },
+            )
+            self.assertEqual(st_bad, 400)
+
+            # 手动粘贴回调 URL 兑换成功（并触发 KSO-1 自动重试发现 drive_id 与用户名）
+            pasted = "http://127.0.0.1/?state=%s&code=good-v7-code" % urllib.parse.quote(s_info["state"], safe="")
+            st_ex, _, ex_res = self._req(
+                "POST",
+                "/api/wps/oauth/web/exchange",
+                body={"code_or_url": pasted, "redirect_uri": "http://127.0.0.1", "verify_state": True},
+            )
+            self.assertEqual(st_ex, 200)
+            self.assertTrue(ex_res["wps"]["ready"])
+            self.assertTrue(ex_res["wps"]["authorized"])
+            self.assertEqual(ex_res["wps"]["user_name"], "肥牛测试用户")
+            self.assertEqual(ex_res["wps"]["user_id"], "uid-888")
+            self.assertGreaterEqual(kso_state["signed_ok"], 1)
+            self.assertEqual(token_requests[0]["redirect_uri"], ["http://127.0.0.1"])
+
+            # /api/wps/oauth/callback 自动回调：即使来自不同 Host/origin 也按 ticket 内的 redirect_uri 兑换，并含 BroadcastChannel
+            cb_uri = "http://192.168.50.177:7300/api/wps/oauth/callback"
+            _, _, cb_start = self._req("POST", "/api/wps/oauth/web/start", body={"redirect_uri": cb_uri})
+            st_cb, cb_hdrs, cb_body = self._req(
+                "GET",
+                "/api/wps/oauth/callback?state=%s&code=cb-v7-code" % urllib.parse.quote(cb_start["state"], safe=""),
+                auth=False,
+                raw_resp=True,
+            )
+            self.assertEqual(st_cb, 200)
+            self.assertIn("text/html", cb_hdrs.get("content-type", ""))
+            cb_html = cb_body.decode("utf-8")
+            self.assertIn("fnmail-wps-auth", cb_html)
+            self.assertIn("BroadcastChannel", cb_html)
+            self.assertEqual(token_requests[1]["redirect_uri"], [cb_uri])
+
+            # 3. 令牌过期自动刷新并保存轮换后的 refresh_token
+            tok_meta = json.loads(self.ctx.db.meta_get(wps_office.TOKEN_META_KEY))
+            tok_meta["expires_at"] = int(time.time()) - 30
+            self.ctx.db.meta_set(wps_office.TOKEN_META_KEY, json.dumps(tok_meta))
+            self.assertEqual(wps_office.get_valid_kdocs_token(self.ctx), "v7-acc-refreshed")
+            tok_after = wps_office._get_token_record(self.ctx)
+            self.assertEqual(tok_after["refresh_token"], "v7-ref-2")
+            self.assertEqual(tok_after["drive_id"], "drv-101")
+
+            # 4. 三步上传打开附件并验证会话复用（复用走 /meta）
+            st_open1, _, o1 = self._req(
+                "POST", "/api/messages/%d/parts/%d/wps-open" % (self.msg_id, self.docx_idx), body={}
+            )
+            self.assertEqual(st_open1, 200)
+            self.assertFalse(o1["reused"])
+            self.assertEqual(o1["mode"], "kdocs")
+            self.assertEqual(o1["session"]["wps_file_id"], "drv-101:fid-900")
+            self.assertEqual(o1["session"]["edit_url"], "https://www.kdocs.cn/l/lnk900")
+            self.assertEqual(uploaded_blobs, [b"ORIG_DOCX_BYTES"])
+            session_id = o1["session"]["id"]
+            dl_ticket = o1["download_ticket"]
+
+            st_open2, _, o2 = self._req(
+                "POST", "/api/messages/%d/parts/%d/wps-open" % (self.msg_id, self.docx_idx), body={}
+            )
+            self.assertEqual(st_open2, 200)
+            self.assertTrue(o2["reused"])
+            self.assertEqual(o2["session"]["id"], session_id)
+            self.assertEqual(len(uploaded_blobs), 1)
+            self.assertEqual(meta_calls["n"], 1)
+
+            # 5. 免登录短票据下载（无票据必须 401）
+            st_no_tk, _, _ = self._req("GET", "/api/wps/sessions/%d/download" % session_id, auth=False)
+            self.assertEqual(st_no_tk, 401)
+            st_dl, dl_hdrs, dl_bytes = self._req(
+                "GET",
+                "/api/wps/sessions/%d/download?_wt=%s" % (session_id, urllib.parse.quote(dl_ticket, safe="")),
+                auth=False,
+                raw_resp=True,
+            )
+            self.assertEqual(st_dl, 200)
+            self.assertEqual(dl_bytes, b"WPS365_EDITED_DOCX")
+            self.assertIn("report.docx", dl_hdrs.get("content-disposition", ""))
+
+            # 6. stage-mail -> mailsend._collect_attachments 正确读取
+            st_stg, _, staged = self._req(
+                "POST", "/api/wps/sessions/%d/stage-mail" % session_id, body={"format": "docx"}
+            )
+            self.assertEqual(st_stg, 200)
+            self.assertRegex(staged["staged_id"], r"^[0-9a-f]{32}$")
+            collected = mailsend._collect_attachments(self.ctx, {"attachments": [staged]})
+            self.assertEqual(len(collected), 1)
+            self.assertEqual(collected[0]["data"], b"WPS365_EDITED_DOCX")
+
+            # 7. save-nas 默认、自动编号、覆盖及路径穿越拦截
+            st_n1, _, n1 = self._req(
+                "POST", "/api/wps/sessions/%d/save-nas" % session_id, body={"format": "docx", "filename": "report.docx"}
+            )
+            self.assertEqual(st_n1, 200)
+            self.assertEqual(n1["rel_path"], "编辑保存/report.docx")
+            with open(n1["path"], "rb") as fh:
+                self.assertEqual(fh.read(), b"WPS365_EDITED_DOCX")
+
+            st_n2, _, n2 = self._req(
+                "POST",
+                "/api/wps/sessions/%d/save-nas" % session_id,
+                body={"format": "docx", "filename": "report.docx", "overwrite": False},
+            )
+            self.assertEqual(st_n2, 200)
+            self.assertEqual(n2["rel_path"], "编辑保存/report (1).docx")
+
+            st_n3, _, n3 = self._req(
+                "POST",
+                "/api/wps/sessions/%d/save-nas" % session_id,
+                body={"format": "docx", "filename": "report.docx", "overwrite": True},
+            )
+            self.assertEqual(st_n3, 200)
+            self.assertEqual(n3["rel_path"], "编辑保存/report.docx")
+
+            for bad_sub in ("../outside", ".open_cache"):
+                st_bad_sub, _, _ = self._req(
+                    "POST", "/api/wps/sessions/%d/save-nas" % session_id, body={"subfolder": bad_sub}
+                )
+                self.assertEqual(st_bad_sub, 400)
+
+            # 8. 删除云端副本走 POST /v7/drives/{drive_id}/files/{file_id}/delete
+            st_del, _, _ = self._req("DELETE", "/api/wps/sessions/%d" % session_id)
+            self.assertEqual(st_del, 200)
+            self.assertIn("drv-101:fid-900", deleted_refs)
+            st_after, _, _ = self._req("GET", "/api/wps/sessions/%d" % session_id)
+            self.assertEqual(st_after, 404)
+
+    def test_legacy_kdocs_v1_compatibility(self):
+        import wps_office
+
+        st_cfg, _, cfg_res = self._req(
+            "POST",
+            "/api/wps/config",
+            body={
+                "mode": "kdocs",
+                "kdocs_api_version": "v1",
+                "kdocs_app_id": "kd-app-1",
+                "kdocs_app_key": "KD_SECRET_KEY",
+            },
+        )
+        self.assertEqual(st_cfg, 200)
+        self.assertEqual(cfg_res["wps"]["kdocs_api_version"], "v1")
+        self.assertEqual(cfg_res["wps"]["kdocs_scopes"], wps_office.LEGACY_KDOCS_SCOPES)
+
+        deleted_tokens = []
+
+        def fake_v1_http(ctx, method, url, headers=None, data=None, timeout=45):
+            if url.startswith(wps_office.KDOCS_TOKEN_URL):
+                return 200, {}, json.dumps({
+                    "code": 0,
+                    "data": {"access_token": "kd-acc-1", "refresh_token": "kd-ref-1", "expires_in": 3600},
+                }).encode("utf-8")
+            if url.startswith(wps_office.KDOCS_REFRESH_URL):
+                return 200, {}, json.dumps({
+                    "code": 0,
+                    "data": {"access_token": "kd-acc-refreshed", "refresh_token": "kd-ref-2", "expires_in": 7200},
+                }).encode("utf-8")
+            if "/user/basic?" in url:
+                return 200, {}, json.dumps({
+                    "code": 0,
+                    "data": {"id": {"open_id": "kd-u1"}, "nickname": "旧版金山用户"},
+                }).encode("utf-8")
+            if method == "POST" and "/personal/files/upload?" in url:
+                return 200, {}, json.dumps({"code": 0, "data": {"id": {"open_id": "kd-file-1"}}}).encode("utf-8")
+            if method == "GET" and "/url/with_edit_token?" in url:
+                return 200, {}, json.dumps({
+                    "code": 0,
+                    "data": {"url": "https://www.kdocs.cn/l/kd-file-1?edit=1", "token": {"token": "edit-tok-1"}},
+                }).encode("utf-8")
+            if method == "GET" and "/download?" in url:
+                return 200, {}, json.dumps({
+                    "code": 0,
+                    "data": {"url": "https://storage.kdocs.cn/files/edited.docx"},
+                }).encode("utf-8")
+            if method == "GET" and url == "https://storage.kdocs.cn/files/edited.docx":
+                return 200, {}, b"KDOCS_V1_EDITED"
+            if method == "DELETE" and "/personal/files/kd-file-1?" in url:
+                deleted_tokens.append("kd-file-1")
+                return 200, {}, json.dumps({"code": 0}).encode("utf-8")
+            raise AssertionError("Unexpected legacy v1 mock URL: %s %s" % (method, url))
+
+        with mock.patch.object(wps_office, "_http_request", side_effect=fake_v1_http):
+            st_start, _, s_info = self._req(
+                "POST", "/api/wps/oauth/web/start", body={"redirect_uri": "http://127.0.0.1"}
+            )
+            self.assertEqual(st_start, 200)
+            self.assertIn("developer.kdocs.cn/h5/auth", s_info["auth_url"])
+            pasted = "http://127.0.0.1/?state=%s&code=good-v1-code" % urllib.parse.quote(s_info["state"], safe="")
+            st_ex, _, ex_res = self._req(
+                "POST",
+                "/api/wps/oauth/web/exchange",
+                body={"code_or_url": pasted, "redirect_uri": "http://127.0.0.1", "verify_state": True},
+            )
+            self.assertEqual(st_ex, 200)
+            self.assertEqual(ex_res["wps"]["user_name"], "旧版金山用户")
+
+            st_open, _, o1 = self._req(
+                "POST", "/api/messages/%d/parts/%d/wps-open" % (self.msg_id, self.docx_idx), body={}
+            )
+            self.assertEqual(st_open, 200)
+            sid = o1["session"]["id"]
+            st_dl, _, dl_bytes = self._req("GET", "/api/wps/sessions/%d/download" % sid, raw_resp=True)
+            self.assertEqual(st_dl, 200)
+            self.assertEqual(dl_bytes, b"KDOCS_V1_EDITED")
+
+            st_del, _, _ = self._req("DELETE", "/api/wps/sessions/%d" % sid)
+            self.assertEqual(st_del, 200)
+            self.assertIn("kd-file-1", deleted_tokens)
+
+    def test_weboffice_mode_probe_signature_callbacks_and_edited_roundtrip(self):
+        import mailsend
+        import wps_office
+
+        # 1. 保存 WebOffice 模式配置，验证 AppSecret 加密且不泄露
+        st_cfg, _, cfg_res = self._req(
+            "POST",
+            "/api/wps/config",
+            body={
+                "mode": "weboffice",
+                "weboffice_app_id": "wo-app-1",
+                "weboffice_app_secret": "WO_TOP_SECRET",
+                "weboffice_callback_base": "",
+            },
+        )
+        self.assertEqual(st_cfg, 200)
+        self.assertTrue(cfg_res["wps"]["ready"])
+        self.assertTrue(cfg_res["wps"]["weboffice_configured"])
+        self.assertEqual(cfg_res["wps"]["probe_file_id"], "fnmailprobe1")
+        self.assertNotIn("WO_TOP_SECRET", json.dumps(cfg_res))
+
+        raw_meta = self.ctx.db.meta_get(wps_office.CONFIG_META_KEY)
+        self.assertNotIn("WO_TOP_SECRET", raw_meta)
+        self.assertIn("v1$", raw_meta)
+
+        # 2. 非法签名返回 403 / code=40003
+        st_bad_sig, bad_sig_res = self._wps_cb_req(
+            "GET", "/api/wps/weboffice/v3/3rd/files/fnmailprobe1", bad_sig=True
+        )
+        self.assertEqual(st_bad_sig, 403)
+        self.assertEqual(bad_sig_res.get("code"), 40003)
+
+        # 3. 控制台探针 fnmailprobe1 可读取并下载有效 .docx ZIP 包
+        st_probe, probe_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/fnmailprobe1")
+        self.assertEqual(st_probe, 200)
+        self.assertEqual(probe_res["code"], 0)
+        self.assertEqual(probe_res["data"]["id"], "fnmailprobe1")
+
+        st_probe_dl, probe_dl_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/fnmailprobe1/download")
+        self.assertEqual(st_probe_dl, 200)
+        raw_st, raw_probe = self._raw_url_get(probe_dl_res["data"]["url"])
+        self.assertEqual(raw_st, 200)
+        self.assertTrue(raw_probe.startswith(b"PK\x03\x04"))
+
+        # 4. 打开真实附件创建 WebOffice 本地会话
+        st_open, _, opened = self._req(
+            "POST", "/api/messages/%d/parts/%d/wps-open" % (self.msg_id, self.docx_idx), body={}
+        )
+        self.assertEqual(st_open, 200)
+        self.assertEqual(opened["mode"], "weboffice")
+        sid = opened["session"]["id"]
+        fid = opened["session"]["wps_file_id"]
+
+        # 5. 元信息 / 下载 / 权限 / 用户列表（全部不带 X-Requested-With）
+        st_info, info_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/%s" % fid)
+        self.assertEqual(st_info, 200)
+        self.assertEqual(info_res["data"]["version"], 1)
+        self.assertEqual(info_res["data"]["size"], len(b"ORIG_DOCX_BYTES"))
+
+        st_dl_info, dl_info_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/%s/download" % fid)
+        self.assertEqual(st_dl_info, 200)
+        st_raw_ok, raw_orig = self._raw_url_get(dl_info_res["data"]["url"])
+        self.assertEqual(st_raw_ok, 200)
+        self.assertEqual(raw_orig, b"ORIG_DOCX_BYTES")
+        st_raw_bad, _ = self._raw_url_get(
+            "http://127.0.0.1:%d/api/wps/weboffice/raw/%s?_wt=invalid" % (self.port, fid)
+        )
+        self.assertEqual(st_raw_bad, 403)
+
+        st_perm, perm_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/%s/permission" % fid)
+        self.assertEqual(st_perm, 200)
+        self.assertEqual(perm_res["data"]["update"], 1)
+        self.assertEqual(perm_res["data"]["rename"], 1)
+
+        st_users, users_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/users?user_ids=u1&user_ids=u2")
+        self.assertEqual(st_users, 200)
+        self.assertEqual(len(users_res["data"]), 2)
+
+        # 6. 三阶段回写保存（version=2）
+        st_prep, prep_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/%s/upload/prepare" % fid)
+        self.assertEqual(st_prep, 200)
+        self.assertIn("sha1", prep_res["data"]["digest_types"])
+
+        addr_body = json.dumps({"name": "report.docx", "size": len(b"WEBOFFICE_EDITED_V2")}).encode("utf-8")
+        st_addr, addr_res = self._wps_cb_req(
+            "POST",
+            "/api/wps/weboffice/v3/3rd/files/%s/upload/address" % fid,
+            body_bytes=addr_body,
+            content_type="application/json",
+        )
+        self.assertEqual(st_addr, 200)
+        import urllib.request
+
+        put_req = urllib.request.Request(addr_res["data"]["url"], data=b"WEBOFFICE_EDITED_V2", method="PUT")
+        with urllib.request.urlopen(put_req, timeout=10) as put_resp:
+            self.assertEqual(put_resp.status, 200)
+
+        comp_body = json.dumps({
+            "request": {"name": "report.docx"},
+            "send_back_params": addr_res["data"]["send_back_params"],
+        }).encode("utf-8")
+        st_comp, comp_res = self._wps_cb_req(
+            "POST",
+            "/api/wps/weboffice/v3/3rd/files/%s/upload/complete" % fid,
+            body_bytes=comp_body,
+            content_type="application/json",
+        )
+        self.assertEqual(st_comp, 200)
+        self.assertEqual(comp_res["data"]["version"], 2)
+
+        # 7. 单阶段 multipart 回写保存（version=3）
+        boundary = "----fnmail_test_boundary"
+        mp_body = (
+            "--%s\r\n"
+            'Content-Disposition: form-data; name="file"; filename="report.docx"\r\n'
+            "Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document\r\n\r\n"
+            % boundary
+        ).encode("utf-8") + b"WEBOFFICE_EDITED_V3" + ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+        st_sp, sp_res = self._wps_cb_req(
+            "POST",
+            "/api/wps/weboffice/v3/3rd/files/%s/upload" % fid,
+            body_bytes=mp_body,
+            content_type="multipart/form-data; boundary=%s" % boundary,
+        )
+        self.assertEqual(st_sp, 200)
+        self.assertEqual(sp_res["data"]["version"], 3)
+
+        # 8. 重命名、版本历史与通知
+        rename_body = json.dumps({"name": u"季度报告_终稿.docx"}, ensure_ascii=False).encode("utf-8")
+        st_ren, ren_res = self._wps_cb_req(
+            "PUT",
+            "/api/wps/weboffice/v3/3rd/files/%s/name" % fid,
+            body_bytes=rename_body,
+            content_type="application/json",
+        )
+        self.assertEqual(st_ren, 200)
+        self.assertEqual(ren_res["code"], 0)
+
+        st_vers, vers_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/%s/versions" % fid)
+        self.assertEqual(st_vers, 200)
+        self.assertEqual(len(vers_res["data"]["histories"]), 3)
+
+        st_v1, v1_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/%s/versions/1" % fid)
+        self.assertEqual(st_v1, 200)
+        self.assertEqual(v1_res["data"]["version"], 1)
+
+        st_v1_dl, v1_dl_res = self._wps_cb_req("GET", "/api/wps/weboffice/v3/3rd/files/%s/versions/1/download" % fid)
+        self.assertEqual(st_v1_dl, 200)
+        st_v1_raw, v1_bytes = self._raw_url_get(v1_dl_res["data"]["url"])
+        self.assertEqual(st_v1_raw, 200)
+        self.assertEqual(v1_bytes, b"ORIG_DOCX_BYTES")
+
+        notify_body = json.dumps({"cmd": "file_save", "body": {"file_id": fid}}).encode("utf-8")
+        st_nf, nf_res = self._wps_cb_req(
+            "POST",
+            "/api/wps/weboffice/v3/3rd/notify",
+            body_bytes=notify_body,
+            content_type="application/json",
+        )
+        self.assertEqual(st_nf, 200)
+        self.assertEqual(nf_res["code"], 0)
+
+        # 9. 从肥牛邮箱接口下载 / 暂存发信 / 存到 NAS，验证读到的是编辑后的 v3 内容与重命名后的文件名
+        st_sess, _, sess_res = self._req("GET", "/api/wps/sessions/%d" % sid)
+        self.assertEqual(st_sess, 200)
+        self.assertEqual(sess_res["session"]["cur_filename"], u"季度报告_终稿.docx")
+
+        st_dl, _, dl_bytes = self._req("GET", "/api/wps/sessions/%d/download" % sid, raw_resp=True)
+        self.assertEqual(st_dl, 200)
+        self.assertEqual(dl_bytes, b"WEBOFFICE_EDITED_V3")
+
+        st_stg, _, staged = self._req("POST", "/api/wps/sessions/%d/stage-mail" % sid, body={})
+        self.assertEqual(st_stg, 200)
+        self.assertEqual(staged["filename"], u"季度报告_终稿.docx")
+        collected = mailsend._collect_attachments(self.ctx, {"attachments": [staged]})
+        self.assertEqual(collected[0]["data"], b"WEBOFFICE_EDITED_V3")
+
+        st_nas, _, nas_res = self._req("POST", "/api/wps/sessions/%d/save-nas" % sid, body={})
+        self.assertEqual(st_nas, 200)
+        self.assertEqual(nas_res["rel_path"], u"编辑保存/季度报告_终稿.docx")
+        with open(nas_res["path"], "rb") as fh:
+            self.assertEqual(fh.read(), b"WEBOFFICE_EDITED_V3")
+
+    def test_personal_skill_mode_cli_install_sha256_login_token_upload_export_and_nas_roundtrip(self):
+        import hashlib
+        import io
+        import tarfile
+        import mailsend
+        import wps_office
+
+        # 1. 验证 open.wps.cn 返回 403000001 ErrPrivileges: interface_company_doc 提示切换模式一
+        err_raw = json.dumps({
+            "code": 403000001,
+            "msg": "kso: PermissionDenied err: ErrPrivileges: interface_company_doc",
+        }).encode("utf-8")
+        with self.assertRaises(wps_office.WpsOfficeError) as ctx_err:
+            wps_office._raise_wps365_error(403, err_raw, u"获取 WPS 个人云盘信息失败")
+        self.assertEqual(ctx_err.exception.status, 403)
+        self.assertIn(u"商业高级版", ctx_err.exception.message)
+        self.assertIn(u"模式一：金山文档个人版", ctx_err.exception.message)
+
+        # 2. 构造 mock kdocs-cli Python 脚本并打包为 tar.gz（刻意去掉可执行位，验证自动 chmod 0o755）
+        mock_cli_script = """#!/usr/bin/env python3
+import json, os, sys, time
+
+log_path = os.path.join(os.environ.get("HOME", "/tmp"), "cli_calls.jsonl")
+args = sys.argv[1:]
+token_env = os.environ.get("KINGSOFT_DOCS_TOKEN", "")
+sid_env = os.environ.get("WPS_SID", "")
+payload = {}
+if "--file" in args:
+    idx = args.index("--file")
+    with open(args[idx + 1], "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+stdin_data = ""
+if args[:3] == ["auth", "set-token", "-"]:
+    stdin_data = sys.stdin.read().strip()
+
+with open(log_path, "a", encoding="utf-8") as lf:
+    lf.write(json.dumps({"args": args, "has_token_env": bool(token_env), "has_sid_env": bool(sid_env), "payload_keys": sorted(payload.keys()), "stdin_len": len(stdin_data)}) + "\\n")
+
+if any(a == "--token" for a in args):
+    sys.stderr.write("FORBIDDEN_ARGV_TOKEN\\n")
+    sys.exit(9)
+
+if args[:2] == ["auth", "login"]:
+    print("请在浏览器打开: https://mcp-center.wps.cn/kdocs-auth/auth-guide?auth_code=test-uuid-1", flush=True)
+    flag = os.path.join(os.environ.get("HOME", "/tmp"), "login_done")
+    for _ in range(50):
+        if os.path.exists(flag):
+            kr = os.path.join(os.environ.get("HOME", "/tmp"), ".kdocs-cli")
+            os.makedirs(kr, exist_ok=True)
+            sys.exit(0)
+        time.sleep(0.05)
+    sys.exit(1)
+
+if args[:3] == ["auth", "set-token", "-"]:
+    if len(stdin_data) < 20:
+        print(json.dumps({"code": 400006, "msg": "invalid token"}))
+        sys.exit(1)
+    print("Token saved")
+    sys.exit(0)
+
+if args[:2] == ["drive", "list-my-files"]:
+    print(json.dumps({"code": 0, "data": {"drive_id": "pdrv-1", "items": [{"drive_id": "pdrv-1", "created_by": {"id": "puid-9", "name": "个人WPS用户"}}]}}))
+    sys.exit(0)
+
+if args[:2] == ["drive", "upload-new-file"]:
+    name = payload.get("name", "doc.docx")
+    fid = "pfid-xlsx-1" if name.endswith(".xlsx") else "pfid-docx-1"
+    print(json.dumps({"code": 0, "data": {"id": fid, "name": name, "link_url": "https://www.kdocs.cn/l/" + fid, "size": len(payload.get("content_base64", ""))}}))
+    sys.exit(0)
+
+if args[:2] == ["drive", "get-file-info"]:
+    fid = payload.get("file_id", "")
+    print(json.dumps({"code": 0, "data": {"id": fid, "link_url": "https://www.kdocs.cn/l/" + fid}}))
+    sys.exit(0)
+
+if args[:2] == ["wps", "export"]:
+    print(json.dumps({"status": "running", "task_id": "exp-task-1", "task_type": "normal_export"}))
+    sys.exit(0)
+
+if args[:2] == ["wps", "query-export"]:
+    if payload.get("format") != "pdf":
+        sys.stderr.write("query-export requires format=pdf\\n")
+        sys.exit(2)
+    print(json.dumps({"status": "finished", "data": {"result": "ok", "url": "https://export.kdocs.cn/signed/report.docx"}}))
+    sys.exit(0)
+
+if args[:2] == ["drive", "download-file"]:
+    fid = payload.get("file_id", "")
+    print(json.dumps({"code": 0, "data": {"url": "https://365.kdocs.cn/dl/" + fid}}))
+    sys.exit(0)
+
+sys.stderr.write("UNEXPECTED:" + " ".join(args) + "\\n")
+sys.exit(3)
+""".encode("utf-8")
+
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="kdocs-cli")
+            info.size = len(mock_cli_script)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(mock_cli_script))
+        good_tar = tar_buf.getvalue()
+        good_sha = hashlib.sha256(good_tar).hexdigest().lower()
+
+        plat = wps_office._detect_kdocs_cli_platform()
+        expected_url = "%skdocs-cli-%s-%s.tar.gz" % (
+            wps_office.KDOCS_CLI_CDN_BASE, wps_office.KDOCS_CLI_VERSION, plat
+        )
+
+        # 3. SHA256 不匹配必须返回 502 并中止安装
+        def fake_bad_cdn(ctx, method, url, headers=None, data=None, timeout=45):
+            self.assertEqual(url, expected_url)
+            return 200, {}, b"corrupted-tarball"
+
+        with mock.patch.object(wps_office, "_http_request", side_effect=fake_bad_cdn):
+            st_bad, _, bad_res = self._req("POST", "/api/wps/personal/cli/install", body={"force": True})
+            self.assertEqual(st_bad, 502)
+            self.assertIn("SHA256", bad_res.get("error", ""))
+
+        # 4. 校验通过后正常安装并赋予执行权限
+        def fake_good_cdn(ctx, method, url, headers=None, data=None, timeout=45):
+            if url == expected_url:
+                return 200, {}, good_tar
+            if url == "https://export.kdocs.cn/signed/report.docx":
+                return 200, {"Content-Type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}, b"PERSONAL_EXPORTED_DOCX"
+            if url == "https://365.kdocs.cn/dl/pfid-xlsx-1":
+                cookie = (headers or {}).get("Cookie", "")
+                if "wps_sid=MY_SECRET_SID_999" in cookie:
+                    return 200, {"Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}, b"PERSONAL_SID_XLSX"
+                return 200, {"Content-Type": "text/html; charset=utf-8"}, b"<!doctype html><html>login</html>"
+            raise AssertionError("Unexpected URL: %s %s" % (method, url))
+
+        with mock.patch.dict(wps_office.KDOCS_CLI_SHA256, {plat: good_sha}):
+            with mock.patch.object(wps_office, "_http_request", side_effect=fake_good_cdn):
+                st_ins, _, ins_res = self._req("POST", "/api/wps/personal/cli/install", body={"force": True})
+                self.assertEqual(st_ins, 200)
+                self.assertTrue(ins_res["wps"]["personal_cli_installed"])
+                self.assertEqual(ins_res["wps"]["mode"], "personal")
+
+                # 5. 浏览器一键登录：start -> pending (含 auth_url) -> 完成标记 -> authorized
+                st_ls, _, ls_res = self._req("POST", "/api/wps/personal/login/start", body={})
+                self.assertEqual(st_ls, 200)
+                self.assertEqual(ls_res["status"], "pending")
+                self.assertIn("mcp-center.wps.cn/kdocs-auth/auth-guide?auth_code=test-uuid-1", ls_res["auth_url"])
+
+                st_lp1, _, lp1 = self._req("POST", "/api/wps/personal/login/poll", body={})
+                self.assertEqual(st_lp1, 200)
+                self.assertEqual(lp1["status"], "pending")
+
+                flag_file = os.path.join(wps_office.kdocs_cli_home(self.ctx), "login_done")
+                with open(flag_file, "w", encoding="utf-8") as fh:
+                    fh.write("ok")
+                lp2 = {}
+                for _ in range(20):
+                    _, _, lp2 = self._req("POST", "/api/wps/personal/login/poll", body={})
+                    if lp2.get("status") != "pending":
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(lp2.get("status"), "authorized")
+                self.assertTrue(lp2["wps"]["ready"])
+                self.assertEqual(lp2["wps"]["personal_user_name"], u"个人WPS用户")
+
+                # 6. 手动粘贴 Skill Token + wps_sid：加密落库且绝不泄露
+                secret_tok = "PERSONAL_SKILL_TOKEN_" + ("x" * 100)
+                secret_sid = "MY_SECRET_SID_999"
+                st_tk, _, tk_res = self._req(
+                    "POST",
+                    "/api/wps/personal/token",
+                    body={"token": secret_tok, "wps_sid": secret_sid},
+                )
+                self.assertEqual(st_tk, 200)
+                self.assertTrue(tk_res["wps"]["personal_authorized"])
+                self.assertTrue(tk_res["wps"]["personal_has_sid"])
+                self.assertNotIn(secret_tok, json.dumps(tk_res))
+                self.assertNotIn(secret_sid, json.dumps(tk_res))
+
+                raw_ptok = self.ctx.db.meta_get(wps_office.PERSONAL_TOKEN_META_KEY)
+                self.assertNotIn(secret_tok, raw_ptok)
+                self.assertNotIn(secret_sid, raw_ptok)
+                self.assertIn("v1$", raw_ptok)
+
+                _, _, boot = self._req("GET", "/api/bootstrap")
+                self.assertNotIn(secret_tok, json.dumps(boot))
+                self.assertNotIn(secret_sid, json.dumps(boot))
+
+                # 7. 上传 .docx -> 复用 -> 异步导出(query-export format=pdf) -> stage-mail -> save-nas -> DELETE(remote_kept)
+                st_o1, _, o1 = self._req(
+                    "POST", "/api/messages/%d/parts/%d/wps-open" % (self.msg_id, self.docx_idx), body={}
+                )
+                self.assertEqual(st_o1, 200)
+                self.assertEqual(o1["mode"], "personal")
+                self.assertFalse(o1["reused"])
+                self.assertEqual(o1["session"]["wps_file_id"], "pfid-docx-1")
+                self.assertIn("pdf", [f["ext"] for f in o1["export_formats"]])
+                docx_sid = o1["session"]["id"]
+
+                st_o2, _, o2 = self._req(
+                    "POST", "/api/messages/%d/parts/%d/wps-open" % (self.msg_id, self.docx_idx), body={}
+                )
+                self.assertEqual(st_o2, 200)
+                self.assertTrue(o2["reused"])
+                self.assertEqual(o2["session"]["id"], docx_sid)
+
+                with mock.patch.object(time, "sleep"):
+                    st_dl, _, dl_bytes = self._req("GET", "/api/wps/sessions/%d/download?format=docx" % docx_sid, raw_resp=True)
+                    self.assertEqual(st_dl, 200)
+                    self.assertEqual(dl_bytes, b"PERSONAL_EXPORTED_DOCX")
+
+                    st_stg, _, staged = self._req("POST", "/api/wps/sessions/%d/stage-mail" % docx_sid, body={"format": "docx"})
+                    self.assertEqual(st_stg, 200)
+                    collected = mailsend._collect_attachments(self.ctx, {"attachments": [staged]})
+                    self.assertEqual(collected[0]["data"], b"PERSONAL_EXPORTED_DOCX")
+
+                    st_nas, _, nas_res = self._req("POST", "/api/wps/sessions/%d/save-nas" % docx_sid, body={"format": "docx"})
+                    self.assertEqual(st_nas, 200)
+                    self.assertEqual(nas_res["rel_path"], u"编辑保存/report.docx")
+                    with open(nas_res["path"], "rb") as fh:
+                        self.assertEqual(fh.read(), b"PERSONAL_EXPORTED_DOCX")
+
+                # 8. 上传 .xlsx -> 校验带 wps_sid cookie 绕过 HTML 登录页成功下载
+                st_ox, _, ox = self._req(
+                    "POST", "/api/messages/%d/parts/%d/wps-open" % (self.msg_id, self.xlsx_idx), body={}
+                )
+                self.assertEqual(st_ox, 200)
+                xlsx_sid = ox["session"]["id"]
+                st_xdl, _, xbytes = self._req("GET", "/api/wps/sessions/%d/download" % xlsx_sid, raw_resp=True)
+                self.assertEqual(st_xdl, 200)
+                self.assertEqual(xbytes, b"PERSONAL_SID_XLSX")
+
+                # 9. 删除个人版会话仅删本地记录，返回 remote_kept=True
+                st_del, _, del_res = self._req("DELETE", "/api/wps/sessions/%d" % docx_sid)
+                self.assertEqual(st_del, 200)
+                self.assertTrue(del_res.get("remote_kept"))
+                self.assertIn(u"不提供远程删除", del_res.get("message", ""))
+
+                # 10. 确认调用记录均走 KINGSOFT_DOCS_TOKEN 环境变量且上传使用 --file（从未出现在 argv）
+                log_path = os.path.join(wps_office.kdocs_cli_home(self.ctx), "cli_calls.jsonl")
+                with open(log_path, "r", encoding="utf-8") as lf:
+                    entries = [json.loads(line) for line in lf if line.strip()]
+                upload_entries = [e for e in entries if e["args"][:2] == ["drive", "upload-new-file"]]
+                self.assertTrue(upload_entries)
+                for ue in upload_entries:
+                    self.assertTrue(ue["has_token_env"])
+                    self.assertTrue(ue["has_sid_env"])
+                    self.assertIn("--file", ue["args"])
+                    self.assertIn("content_base64", ue["payload_keys"])
 
 
 if __name__ == "__main__":

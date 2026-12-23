@@ -160,6 +160,29 @@ CREATE TABLE IF NOT EXISTS google_sessions (
     updated_at     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_google_sess_part ON google_sessions(message_id, part_index, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS wps_sessions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode           TEXT    NOT NULL DEFAULT 'kdocs',
+    message_id     INTEGER NOT NULL DEFAULT 0,
+    part_index     INTEGER NOT NULL DEFAULT 0,
+    account_id     INTEGER NOT NULL DEFAULT 0,
+    orig_filename  TEXT    NOT NULL DEFAULT '',
+    cur_filename   TEXT    NOT NULL DEFAULT '',
+    source_mime    TEXT    NOT NULL DEFAULT '',
+    wps_kind       TEXT    NOT NULL DEFAULT '',
+    wps_file_id    TEXT    NOT NULL DEFAULT '',
+    edit_url       TEXT    NOT NULL DEFAULT '',
+    preview_url    TEXT    NOT NULL DEFAULT '',
+    local_rel_path TEXT    NOT NULL DEFAULT '',
+    version        INTEGER NOT NULL DEFAULT 1,
+    file_size      INTEGER NOT NULL DEFAULT 0,
+    file_sha1      TEXT    NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL DEFAULT 0,
+    updated_at     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_wps_sess_part ON wps_sessions(mode, message_id, part_index, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wps_sess_fid ON wps_sessions(wps_file_id);
 """
 
 MIGRATIONS = (
