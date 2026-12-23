@@ -691,13 +691,27 @@ function enterApp() {
   });
 }
 
-function reload() {
+function reload(options) {
+  options = options || {};
+  var hadBoot = !!state.boot;
+  var prevSig = state.mailSig;
+  var prevLatestId = state.mailLatestId;
   return api('/api/bootstrap').then(function (data) {
+    var nextSig = mailboxSignature(data);
+    var nextLatestId = Number((data && data.unread && data.unread.latest_id) || 0);
+    var changed = hadBoot && nextSig !== prevSig;
     applyBoot(data);
     renderHeaderStatus();
     renderSidebar();
     renderTabBar();
+    renderSyncIndicators();
     refreshHomeTab({ quiet: true });
+    if ((changed || options.forceList) && $('#listBody')) {
+      loadMessages({ quiet: true });
+    }
+    if (hadBoot && prevLatestId !== null && nextLatestId > prevLatestId) {
+      notifyNewMail(prevLatestId);
+    }
     return data;
   });
 }
@@ -724,9 +738,10 @@ function inboxTotal(boot) {
 
 function mailboxSignature(boot) {
   if (!boot) return '';
-  var parts = [(boot.accounts || []).length];
+  var latestId = Number((boot.unread && boot.unread.latest_id) || 0);
+  var parts = [(boot.accounts || []).length, 'L' + latestId];
   (boot.folders || []).forEach(function (folder) {
-    parts.push(folder.id + ':' + (folder.total || 0) + ':' + (folder.unread || 0));
+    parts.push(folder.id + ':' + (folder.total || 0) + ':' + (folder.unread || 0) + ':' + (folder.starred || 0));
   });
   return parts.join('|');
 }
@@ -739,16 +754,34 @@ function refreshMailbox(options) {
     var changed = mailboxSignature(data) !== state.mailSig;
     var nextLatestId = Number((data && data.unread && data.unread.latest_id) || 0);
     applyBoot(data);
-    if (!changed && !options.force) return;
+    if (!changed && !options.force) return data;
     renderHeaderStatus();
     renderSidebar();
     renderTabBar();
+    renderSyncIndicators();
     if ($('#listBody')) loadMessages({ quiet: true });
     refreshHomeTab({ quiet: true });
     if (prevLatestId !== null && nextLatestId > prevLatestId) {
       notifyNewMail(prevLatestId);
     }
+    return data;
   }).catch(function () { });
+}
+
+function clearFastSyncPoll() {
+  if (state.syncPollTimer) {
+    clearTimeout(state.syncPollTimer);
+    state.syncPollTimer = null;
+  }
+}
+
+function scheduleFastSyncPoll(delayMs) {
+  clearFastSyncPoll();
+  if (!state.token) return;
+  state.syncPollTimer = setTimeout(function () {
+    state.syncPollTimer = null;
+    pollSync();
+  }, Math.max(200, Number(delayMs) || 700));
 }
 
 function startTimers() {
@@ -760,8 +793,10 @@ function startTimers() {
 function stopTimers() {
   if (state.refreshTimer) clearInterval(state.refreshTimer);
   if (state.syncTimer) clearInterval(state.syncTimer);
+  clearFastSyncPoll();
   state.refreshTimer = null;
   state.syncTimer = null;
+  state.syncPolling = false;
 }
 
 function doLogout() {
@@ -771,6 +806,8 @@ function doLogout() {
     stopTimers();
     state.boot = null;
     state.mailLatestId = null;
+    state.lastBusy = false;
+    state.manualSync = null;
     document.title = '肥牛邮箱';
     state.list = null;
     state.selection = {};
@@ -831,26 +868,206 @@ function copyText(text) {
 function anySyncing() {
   if (!state.boot) return false;
   var keys = Object.keys(state.boot.sync || {});
-  return keys.some(function (key) { return state.boot.sync[key].busy || state.boot.sync[key].running; });
+  return keys.some(function (key) {
+    var s = state.boot.sync[key] || {};
+    return !!(s.busy || s.running);
+  });
+}
+
+function syncProgressLabel() {
+  if (!state.boot || !state.boot.sync) return '';
+  var keys = Object.keys(state.boot.sync);
+  for (var i = 0; i < keys.length; i++) {
+    var s = state.boot.sync[keys[i]] || {};
+    if (!s.busy && !s.running) continue;
+    var label = '正在收取新邮件';
+    if (s.stage) label += ' · ' + s.stage;
+    if (Number(s.total) > 0) label += ' (' + (Number(s.current) || 0) + '/' + Number(s.total) + ')';
+    return label;
+  }
+  return '';
+}
+
+function renderSyncIndicators() {
+  var busy = anySyncing();
+  var heroBtn = $('[data-act="hero-sync"]');
+  if (heroBtn) {
+    if (heroBtn.classList) heroBtn.classList.toggle('is-syncing', busy);
+    heroBtn.innerHTML = busy
+      ? '<span class="hero-ico">⏳</span><span>收信中</span>'
+      : '<span class="hero-ico">📥</span><span>收 信</span>';
+  }
+  var tbBtn = $('[data-sync-btn="toolbar"]');
+  if (tbBtn) {
+    if (tbBtn.classList) tbBtn.classList.toggle('is-syncing', busy);
+    tbBtn.textContent = busy ? '⏳ 收信中…' : '📥 收信';
+  }
+  if ($('#mailSubbar')) renderMailSubbar();
+}
+
+function recordManualSyncState(key, st) {
+  var ms = state.manualSync;
+  if (!ms || !st) return;
+  if (ms.ids.indexOf(String(key)) < 0 || ms.done[String(key)]) return;
+  if (st.busy || st.running) return;
+  ms.done[String(key)] = true;
+  if (st.error) {
+    ms.errors.push(st.error);
+  } else if (st.result && typeof st.result.fetched !== 'undefined') {
+    ms.fetched += Number(st.result.fetched) || 0;
+  }
+}
+
+function finishManualSyncIfDone() {
+  var ms = state.manualSync;
+  if (!ms) return;
+  var pending = ms.ids.some(function (id) { return !ms.done[String(id)]; });
+  if (pending) return;
+  state.manualSync = null;
+  if (ms.errors.length) {
+    toast('收信失败：' + ms.errors.join('；'), 'err');
+  } else if (ms.fetched > 0) {
+    toast('收信完成：新收到 ' + ms.fetched + ' 封邮件', 'ok');
+  } else {
+    toast('收信完成：当前已是最新，暂无新邮件', 'ok');
+  }
+}
+
+function triggerMailSync(accountIds, opts) {
+  opts = opts || {};
+  var allAccounts = (state.boot && state.boot.accounts) || [];
+  var ids = (accountIds && accountIds.length)
+    ? accountIds.map(Number)
+    : allAccounts.map(function (a) { return a.id; });
+  if (!ids.length) {
+    toast('请先添加邮箱账号', 'err');
+    setView('accounts');
+    return Promise.resolve();
+  }
+  if (!state.boot) state.boot = {};
+  if (!state.boot.sync) state.boot.sync = {};
+  if (opts.ensureMailTab && !getWorkTab('mail')) {
+    openMailTab({ reloadList: true });
+  }
+  if (opts.resetPage && activeTabId === 'mail' && state.page > 1) {
+    state.page = 1;
+  }
+
+  var prevManual = state.manualSync;
+  var msIds = prevManual ? prevManual.ids.slice() : [];
+  ids.forEach(function (id) {
+    var k = String(id);
+    if (msIds.indexOf(k) < 0) msIds.push(k);
+    if (!state.boot.sync[k] || (!state.boot.sync[k].busy && !state.boot.sync[k].running)) {
+      state.boot.sync[k] = {
+        running: true,
+        busy: true,
+        stage: '连接中',
+        message: '正在连接服务器…',
+        current: 0,
+        total: 0
+      };
+    }
+  });
+  state.manualSync = {
+    ids: msIds,
+    done: prevManual ? prevManual.done : {},
+    fetched: prevManual ? prevManual.fetched : 0,
+    errors: prevManual ? prevManual.errors : []
+  };
+  ids.forEach(function (id) { delete state.manualSync.done[String(id)]; });
+  state.lastBusy = true;
+  renderSyncIndicators();
+  renderAccountStatus();
+
+  return Promise.all(ids.map(function (id) {
+    var key = String(id);
+    return api('/api/accounts/' + key + '/sync', { method: 'POST' }).then(function (res) {
+      if (res && res.state) {
+        state.boot.sync[key] = res.state;
+        recordManualSyncState(key, res.state);
+      }
+    }).catch(function (err) {
+      var errState = { running: false, busy: false, error: (err && err.message) || '启动收信失败' };
+      state.boot.sync[key] = errState;
+      recordManualSyncState(key, errState);
+    });
+  })).then(function () {
+    renderSyncIndicators();
+    renderAccountStatus();
+    if (anySyncing()) {
+      scheduleFastSyncPoll(450);
+    } else {
+      state.lastBusy = false;
+      return refreshMailbox({ force: true }).then(function () {
+        refreshAccountsTab();
+        renderSyncIndicators();
+        finishManualSyncIfDone();
+      });
+    }
+  });
 }
 
 function pollSync() {
-  if (!state.boot) return;
-  var keys = Object.keys(state.boot.sync || {});
-  var busy = keys.filter(function (k) { return state.boot.sync[k].busy || state.boot.sync[k].running; });
+  if (!state.boot || state.syncPolling) return Promise.resolve();
+  if (!state.boot.sync) state.boot.sync = {};
+  var keys = Object.keys(state.boot.sync);
+  var busySet = {};
+  keys.forEach(function (k) {
+    var s = state.boot.sync[k] || {};
+    if (s.busy || s.running) busySet[k] = true;
+  });
+  if (state.manualSync) {
+    state.manualSync.ids.forEach(function (k) {
+      if (!state.manualSync.done[k]) busySet[k] = true;
+    });
+  }
+  var busy = Object.keys(busySet);
   if (!busy.length) {
+    clearFastSyncPoll();
     if (state.lastBusy) {
       state.lastBusy = false;
-      refreshMailbox().then(function () { renderAccountStatus(); });
+      return refreshMailbox({ force: true }).then(function () {
+        refreshAccountsTab();
+        renderSyncIndicators();
+        finishManualSyncIfDone();
+      });
     }
-    return;
+    return Promise.resolve();
   }
+
   state.lastBusy = true;
-  busy.forEach(function (key) {
-    api('/api/accounts/' + key + '/sync').then(function (data) {
-      state.boot.sync[key] = data.state;
-      renderAccountStatus();
-    }).catch(function () { });
+  state.syncPolling = true;
+  var midSyncProgress = false;
+  return Promise.all(busy.map(function (key) {
+    var prev = state.boot.sync[key] || {};
+    var prevCur = Number(prev.current) || 0;
+    return api('/api/accounts/' + key + '/sync').then(function (data) {
+      var st = (data && data.state) || {};
+      state.boot.sync[key] = st;
+      if ((st.busy || st.running) && Number(st.current) > prevCur) {
+        midSyncProgress = true;
+      }
+      recordManualSyncState(key, st);
+    }).catch(function () {
+      // 网络波动时保留原状态，等待下次轮询重试
+    });
+  })).then(function () {
+    state.syncPolling = false;
+    renderSyncIndicators();
+    renderAccountStatus();
+    if (anySyncing()) {
+      if (midSyncProgress) refreshMailbox({ force: true });
+      scheduleFastSyncPoll(700);
+      return;
+    }
+    clearFastSyncPoll();
+    state.lastBusy = false;
+    return refreshMailbox({ force: true }).then(function () {
+      refreshAccountsTab();
+      renderSyncIndicators();
+      finishManualSyncIfDone();
+    });
   });
 }
 
@@ -859,7 +1076,7 @@ function pollSync() {
 function setView(view) {
   closeSidebar();
   if (view === 'home') { openHomeTab(); return; }
-  if (view === 'mail') { openMailTab({ reloadList: false }); return; }
+  if (view === 'mail') { openMailTab({ reloadList: true }); refreshMailbox({ force: true }); return; }
   if (view === 'contacts') { openContactsTab(); return; }
   if (view === 'accounts') { openAccountsTab(); return; }
   if (view === 'logs') { openLogsTab(); return; }
@@ -1000,8 +1217,7 @@ function onSidebarClick(event) {
   if (item.dataset.act === 'close-side') { closeSidebar(); return; }
   if (item.dataset.act === 'hero-sync') {
     closeSidebar();
-    syncCurrent();
-    setTimeout(function () { reload().then(refreshAccountsTab).catch(function () { }); }, 1200);
+    triggerMailSync(null, { ensureMailTab: !workTabs.length });
     return;
   }
   if (item.dataset.act === 'hero-compose') { closeSidebar(); openCompose({}); return; }
@@ -1353,10 +1569,7 @@ function openHomeTab(opts) {
         var syncAcc = event.target.closest('[data-home-sync-acc]');
         if (syncAcc) {
           var aid = Number(syncAcc.dataset.homeSyncAcc);
-          api('/api/accounts/' + aid + '/sync', { method: 'POST' }).then(function () {
-            toast('已开始收信', 'ok');
-            setTimeout(pollSync, 700);
-          }).catch(function (err) { toast(err.message, 'err'); });
+          triggerMailSync([aid]);
           return;
         }
         var actBtn = event.target.closest('[data-home-act]');
@@ -1380,11 +1593,7 @@ function openHomeTab(opts) {
           return;
         }
         if (act === 'sync-all') {
-          var ids = ((state.boot && state.boot.accounts) || []).map(function (a) { return a.id; });
-          if (!ids.length) { toast('请先添加邮箱账号', 'err'); return; }
-          Promise.all(ids.map(function (id) { return api('/api/accounts/' + id + '/sync', { method: 'POST' }); }))
-            .then(function () { toast('已开始收取全部账号', 'ok'); setTimeout(pollSync, 800); })
-            .catch(function (err) { toast(err.message, 'err'); });
+          triggerMailSync(null);
         }
       });
       loadHomeRecent(panel);
@@ -1477,6 +1686,7 @@ function renderMail() {
     '    </div>' +
     '  </div>' +
     '  <button type="button" class="btn small" data-batch="move">移动到…</button>' +
+    '  <button type="button" class="btn small netease-outline" data-act="sync-current" data-sync-btn="toolbar">📥 收信</button>' +
     '  <button type="button" class="btn small" data-act="refresh-list" title="刷新列表">刷新</button>' +
     folderActions +
     '  <div class="spacer"></div>' +
@@ -1492,7 +1702,7 @@ function renderMail() {
     '<div class="list-body" id="listBody"></div>';
   pane.innerHTML = html;
   renderHeaderStatus();
-  renderMailSubbar();
+  renderSyncIndicators();
   loadMessages();
 }
 
@@ -1507,6 +1717,9 @@ function renderMailSubbar() {
 
   var html = '<span class="sub-scope">' + esc(scopeName) + '</span>' +
     '<span class="muted">共 ' + total + ' 封' + (pageUnread ? ' · 本页未读 ' + pageUnread + ' 封' : '') + '</span>';
+  if (anySyncing()) {
+    html += '<span class="sync-live-pill">⏳ ' + esc(syncProgressLabel()) + '</span>';
+  }
   if (pageUnread > 0) {
     html += '<button type="button" class="link-btn" data-act="mark-page-read">全部设为已读</button>';
   }
@@ -1541,10 +1754,12 @@ function currentFolderName() {
   return (account ? (account.name || account.email) : '') + ' · 收件箱';
 }
 
+var listReqSeq = 0;
+
 function loadMessages(options) {
   options = options || {};
   var body = $('#listBody');
-  if (!body) return;
+  if (!body) return Promise.resolve();
   var scrollTop = body.scrollTop;
   if (!options.quiet) body.innerHTML = '<div class="empty">正在加载…</div>';
   var params = {
@@ -1558,11 +1773,14 @@ function loadMessages(options) {
     if (state.target.accountId !== null) params.account_id = state.target.accountId;
     params.kind = state.target.kind || 'inbox';
   }
-  api('/api/messages', { params: params }).then(function (data) {
+  var reqSeq = ++listReqSeq;
+  return api('/api/messages', { params: params }).then(function (data) {
+    if (reqSeq !== listReqSeq) return;
     state.list = data;
     renderMessageList();
     if (options.quiet) body.scrollTop = scrollTop;
   }).catch(function (err) {
+    if (reqSeq !== listReqSeq) return;
     if (options.quiet) return;
     body.innerHTML = '<div class="empty">加载失败：' + esc(err.message) + '</div>';
   });
@@ -1725,7 +1943,7 @@ function onListPaneClick(event) {
   if (batch) { handleBatch(batch.dataset.batch); return; }
 
   if (target.closest('[data-act="do-search"]')) { doSearch(); return; }
-  if (target.closest('[data-act="refresh-list"]')) { loadMessages(); reload().catch(function () { }); return; }
+  if (target.closest('[data-act="refresh-list"]')) { refreshMailbox({ force: true }); loadMessages(); return; }
   if (target.closest('[data-act="sync-current"]')) { syncCurrent(); return; }
   if (target.closest('[data-act="rename-folder"]')) { promptRenameFolder(); return; }
   if (target.closest('[data-act="delete-folder"]')) { promptDeleteFolder(); return; }
@@ -1807,14 +2025,7 @@ function openFolderPicker(onPick, accountId) {
 }
 
 function syncCurrent() {
-  var ids = state.target.accountId !== null ? [state.target.accountId] : (state.boot.accounts || []).map(function (a) { return a.id; });
-  if (!ids.length) { toast('请先添加邮箱账号', 'err'); return; }
-  Promise.all(ids.map(function (id) {
-    return api('/api/accounts/' + id + '/sync', { method: 'POST' });
-  })).then(function () {
-    toast('已开始收信', 'ok');
-    setTimeout(pollSync, 800);
-  }).catch(function (err) { toast(err.message, 'err'); });
+  return triggerMailSync(state.target.accountId !== null ? [state.target.accountId] : null);
 }
 
 /* ===================================================================== 邮件阅读标签页 */
@@ -4256,10 +4467,7 @@ function onAccountsClick(event) {
   }
   var sync = target.closest('[data-acc-sync]');
   if (sync) {
-    api('/api/accounts/' + sync.dataset.accSync + '/sync', { method: 'POST' }).then(function () {
-      toast('已开始收信', 'ok');
-      setTimeout(pollSync, 600);
-    }).catch(function (err) { toast(err.message, 'err'); });
+    triggerMailSync([Number(sync.dataset.accSync)]);
     return;
   }
   var test = target.closest('[data-acc-test]');

@@ -1068,6 +1068,298 @@ vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
         out = subprocess.check_output(["node", "-e", script], text=True).strip()
         self.assertEqual(out, "MULTITAB_OK")
 
+    def test_sync_manager_trigger_sets_running_state_synchronously(self):
+        import mailfetch
+        import scheduler
+
+        tmp = tempfile.mkdtemp(prefix="fnmail_syncmgr_")
+        ctx = make_test_context(tmp)
+        try:
+            acc_id = repo.create_account(
+                ctx,
+                {
+                    "name": "IMAP同步测试",
+                    "email": "imap@example.com",
+                    "protocol": "imap",
+                    "in_host": "imap.example.com",
+                    "in_port": 993,
+                    "in_password": "secret",
+                },
+            )
+            gate = threading.Event()
+            entered = threading.Event()
+
+            def fake_sync(c, aid, progress=None, should_stop=None):
+                entered.set()
+                gate.wait(timeout=5)
+                if progress:
+                    progress("完成", "同步完成", 1, 1)
+                return {"protocol": "imap", "fetched": 1, "failed": 0, "folders": 1}
+
+            mgr = scheduler.SyncManager(ctx)
+            with mock.patch.object(mailfetch, "sync_imap", side_effect=fake_sync):
+                self.assertTrue(mgr.trigger(acc_id, manual=True))
+                st = mgr.state(acc_id)
+                self.assertTrue(st["running"])
+                self.assertTrue(st["busy"])
+                self.assertEqual(st["seq"], 1)
+                self.assertFalse(mgr.trigger(acc_id, manual=True))
+                self.assertTrue(entered.wait(timeout=2))
+                gate.set()
+                deadline = time.time() + 3
+                while mgr.is_running(acc_id) and time.time() < deadline:
+                    time.sleep(0.02)
+                st_done = mgr.state(acc_id)
+                self.assertFalse(st_done["running"])
+                self.assertFalse(st_done["busy"])
+                self.assertEqual(st_done["seq"], 1)
+                self.assertEqual(st_done["result"]["fetched"], 1)
+
+                # 第二次触发必须同步覆写为新的 running=True 且 seq 递增，绝不返回上一轮完成态
+                gate.clear()
+                entered.clear()
+                self.assertTrue(mgr.trigger(acc_id, manual=True))
+                st2 = mgr.state(acc_id)
+                self.assertTrue(st2["running"])
+                self.assertTrue(st2["busy"])
+                self.assertEqual(st2["seq"], 2)
+                self.assertIsNone(st2["result"])
+                gate.set()
+                mgr.stop()
+        finally:
+            ctx.db.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js 未安装，跳过收信自动刷新逻辑校验")
+    def test_frontend_sync_triggers_poll_and_refreshes_inbox_via_node(self):
+        import subprocess
+
+        app_js = os.path.join(REPO_ROOT, "fnmail", "app", "www", "app.js")
+        script = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+function makeClassList(el) {
+  return {
+    _set: new Set((el.className || '').split(/\s+/).filter(Boolean)),
+    _sync() { el.className = Array.from(this._set).join(' '); },
+    add(c) { this._set.add(c); this._sync(); },
+    remove(c) { this._set.delete(c); this._sync(); },
+    toggle(c, force) {
+      const on = force !== undefined ? !!force : !this._set.has(c);
+      if (on) this._set.add(c); else this._set.delete(c);
+      this._sync();
+      return on;
+    },
+    contains(c) { return this._set.has(c); }
+  };
+}
+
+function makeEl(tag, id) {
+  const el = {
+    tagName: String(tag || 'div').toUpperCase(),
+    id: id || '',
+    className: '',
+    dataset: {},
+    attrs: {},
+    style: {},
+    children: [],
+    parentNode: null,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    checked: false,
+    scrollTop: 0,
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] || null; },
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+    },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    addEventListener() {},
+    querySelector(sel) {
+      if (sel === '#listPane') return byId.listPane;
+      return null;
+    },
+    querySelectorAll() { return []; }
+  };
+  el.classList = makeClassList(el);
+  return el;
+}
+
+const byId = {
+  tabBar: makeEl('div', 'tabBar'),
+  tabPanels: makeEl('div', 'tabPanels'),
+  emptyWorkspace: makeEl('div', 'emptyWorkspace'),
+  listPane: makeEl('section', 'listPane'),
+  listBody: makeEl('div', 'listBody'),
+  mailSubbar: makeEl('div', 'mailSubbar'),
+  sidebar: makeEl('aside', 'sidebar'),
+  toastRoot: makeEl('div', 'toastRoot')
+};
+const heroBtn = makeEl('button', '');
+const tbBtn = makeEl('button', '');
+const toasts = [];
+byId.toastRoot.appendChild = function (child) {
+  toasts.push(child.textContent || '');
+  return child;
+};
+
+let syncPhase = 'running';
+let latestMailVersion = 1;
+
+function bootData() {
+  const total = latestMailVersion === 1 ? 1 : (latestMailVersion === 2 ? 3 : 4);
+  const latestId = latestMailVersion === 1 ? 201 : (latestMailVersion === 2 ? 202 : 203);
+  return {
+    accounts: [{ id: 1, name: '主账号', email: 'me@ex.com', protocol: 'imap', last_sync: 100 }],
+    folders: [{ id: 3, account_id: 1, name: '收件箱', kind: 'inbox', unread: total, total: total, starred: 0 }],
+    unread: { total: total, latest_id: latestId, per_account: { 1: total } },
+    sync: {
+      '1': syncPhase === 'running'
+        ? { seq: 1, running: true, busy: true, stage: '同步中', current: 0, total: 2 }
+        : { seq: 1, running: false, busy: false, stage: '完成', current: 2, total: 2, result: { fetched: 2 } }
+    }
+  };
+}
+
+function messagesData() {
+  const items = [
+    { id: 201, account_id: 1, folder_id: 3, subject: '旧邮件', sender: 'a@ex.com', date_ts: 100, is_read: 0, is_starred: 0, has_attachments: 0 }
+  ];
+  if (latestMailVersion >= 2) {
+    items.unshift({ id: 202, account_id: 1, folder_id: 3, subject: '刚收到的新邮件', sender: 'b@ex.com', date_ts: 200, is_read: 0, is_starred: 0, has_attachments: 0 });
+  }
+  if (latestMailVersion >= 3) {
+    items.unshift({ id: 203, account_id: 1, folder_id: 3, subject: '第三封新邮件', sender: 'c@ex.com', date_ts: 300, is_read: 0, is_starred: 0, has_attachments: 0 });
+  }
+  return { items: items, total: items.length, page: 1, size: 50 };
+}
+
+const doc = {
+  title: '肥牛邮箱',
+  body: makeEl('body'),
+  getElementById: (id) => byId[id] || null,
+  querySelector: (sel) => {
+    if (sel.startsWith('#')) return byId[sel.slice(1)] || null;
+    if (sel === '[data-act="hero-sync"]') return heroBtn;
+    if (sel === '[data-sync-btn="toolbar"]') return tbBtn;
+    return null;
+  },
+  querySelectorAll: () => [],
+  createElement: (tag) => makeEl(tag),
+  addEventListener: () => {}
+};
+
+const win = {
+  self: 1,
+  top: 1,
+  __FNMAIL_VERSION__: '1.3.2',
+  addEventListener: () => {},
+  matchMedia: () => ({ matches: false })
+};
+
+const ctx = {
+  window: win,
+  document: doc,
+  localStorage: { getItem: () => 'tok-test', setItem: () => {}, removeItem: () => {} },
+  sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  location: { pathname: '/', search: '', hash: '', origin: 'http://localhost', href: 'http://localhost/' },
+  history: { replaceState: () => {} },
+  navigator: {},
+  URL: URL,
+  URLSearchParams: URLSearchParams,
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const path = new URL(String(url), 'http://localhost').pathname;
+    let payload = {};
+    if (path === '/api/accounts/1/sync' && method === 'POST') {
+      payload = { ok: true, started: true, state: { seq: 1, running: true, busy: true, stage: '准备中', current: 0, total: 0 } };
+    } else if (path === '/api/accounts/1/sync' && method === 'GET') {
+      payload = {
+        state: syncPhase === 'running'
+          ? { seq: 1, running: true, busy: true, stage: '同步中', current: 1, total: 2 }
+          : { seq: 1, running: false, busy: false, stage: '完成', current: 2, total: 2, result: { fetched: 2 } }
+      };
+    } else if (path === '/api/bootstrap') {
+      payload = bootData();
+    } else if (path === '/api/messages') {
+      payload = messagesData();
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+  },
+  console: console,
+  Promise: Promise,
+  Object: Object,
+  Array: Array,
+  Number: Number,
+  String: String,
+  Boolean: Boolean,
+  Date: Date,
+  Math: Math,
+  JSON: JSON,
+  setTimeout: setTimeout,
+  clearTimeout: clearTimeout,
+  setInterval: () => 1,
+  clearInterval: () => {}
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
+
+(async () => {
+  ctx.state.token = 'tok-test';
+  ctx.applyBoot(bootData());
+  ctx.state.target = { accountId: 1, folderId: null, kind: 'inbox' };
+  await ctx.loadMessages();
+  if (!byId.listBody.innerHTML.includes('旧邮件')) {
+    throw new Error('Initial list should show 旧邮件');
+  }
+
+  // 1. 触发收信后立即记录 running 状态与 UI 指示，绝不丢弃返回状态
+  await ctx.triggerMailSync([1]);
+  if (!ctx.state.boot.sync['1'] || !ctx.state.boot.sync['1'].running) {
+    throw new Error('triggerMailSync must persist running state immediately');
+  }
+  if (!ctx.state.lastBusy || !tbBtn.textContent.includes('收信中')) {
+    throw new Error('Toolbar button should show 收信中 during sync');
+  }
+  if (!byId.mailSubbar.innerHTML.includes('sync-live-pill')) {
+    throw new Error('mailSubbar should show live sync pill during sync');
+  }
+
+  // 2. 模拟后端收信完成并新增邮件，pollSync 必须自动刷新收件箱并弹出完成提示
+  syncPhase = 'done';
+  latestMailVersion = 2;
+  await ctx.pollSync();
+  await new Promise((r) => setTimeout(r, 20));
+  if (!byId.listBody.innerHTML.includes('刚收到的新邮件')) {
+    throw new Error('pollSync must auto-refresh #listBody with newly fetched mail');
+  }
+  if (tbBtn.textContent !== '📥 收信') {
+    throw new Error('Toolbar button should reset after sync completion, got: ' + tbBtn.textContent);
+  }
+  if (!toasts.some((t) => t.includes('新收到 2 封邮件'))) {
+    throw new Error('Completion toast missing, got: ' + JSON.stringify(toasts));
+  }
+
+  // 3. 模拟新邮件到达后调用 reload()，必须同步刷新 #listBody（绝不污染 mailSig）
+  latestMailVersion = 3;
+  await ctx.reload();
+  await new Promise((r) => setTimeout(r, 20));
+  if (!byId.listBody.innerHTML.includes('第三封新邮件')) {
+    throw new Error('reload() must refresh #listBody when mailboxSignature/latest_id changes');
+  }
+  ctx.stopTimers();
+  console.log('SYNC_REFRESH_OK');
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+""" % json.dumps(app_js)
+        out = subprocess.check_output(["node", "-e", script], text=True).strip()
+        self.assertEqual(out, "SYNC_REFRESH_OK")
+
 
 class TestGoogleOfficeIntegration(unittest.TestCase):
     def setUp(self):

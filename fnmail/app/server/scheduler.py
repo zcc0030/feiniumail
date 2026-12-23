@@ -24,6 +24,7 @@ class SyncManager(object):
         self._busy = set()
         self._cancelled = set()
         self._workers = {}
+        self._seq = 0
 
     # ---------------------------------------------------------------- 生命周期
     def start(self):
@@ -103,8 +104,23 @@ class SyncManager(object):
                 return False
             self._busy.add(account_id)
             self._cancelled.discard(account_id)
+            self._seq += 1
+            state = {
+                "seq": self._seq,
+                "running": True,
+                "stage": u"准备中",
+                "message": u"正在连接邮件服务器…",
+                "current": 0,
+                "total": 0,
+                "started": int(time.time()),
+                "finished": 0,
+                "result": None,
+                "error": "",
+                "manual": bool(manual),
+            }
+            self.ctx.sync_state[account_id] = state
             thread = threading.Thread(
-                target=self._run, args=(account_id, manual), name="fnmail-sync-%d" % account_id, daemon=True
+                target=self._run, args=(account_id, manual, state), name="fnmail-sync-%d" % account_id, daemon=True
             )
             self._workers[account_id] = thread
         thread.start()
@@ -119,6 +135,7 @@ class SyncManager(object):
         state = self.ctx.sync_state.get(account_id)
         if state is None:
             state = {
+                "seq": 0,
                 "running": False,
                 "stage": "",
                 "message": "",
@@ -139,21 +156,23 @@ class SyncManager(object):
         return data
 
     # ---------------------------------------------------------------- 执行
-    def _run(self, account_id, manual):
+    def _run(self, account_id, manual, state=None):
         ctx = self.ctx
-        state = {
-            "running": True,
-            "stage": u"准备中",
-            "message": "",
-            "current": 0,
-            "total": 0,
-            "started": int(time.time()),
-            "finished": 0,
-            "result": None,
-            "error": "",
-            "manual": bool(manual),
-        }
-        ctx.sync_state[account_id] = state
+        if state is None:
+            state = {
+                "seq": 0,
+                "running": True,
+                "stage": u"准备中",
+                "message": "",
+                "current": 0,
+                "total": 0,
+                "started": int(time.time()),
+                "finished": 0,
+                "result": None,
+                "error": "",
+                "manual": bool(manual),
+            }
+            ctx.sync_state[account_id] = state
 
         def progress(stage, message, current, total):
             state["stage"] = stage or ""

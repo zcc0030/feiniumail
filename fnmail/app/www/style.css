@@ -863,6 +863,23 @@ textarea.addr-box {
   font-size: 13px;
   line-height: 1;
 }
+.mail-subbar .sync-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 12px;
+  font-weight: 500;
+}
+.is-syncing {
+  color: var(--brand-dark) !important;
+  background: var(--brand-soft) !important;
+  border-color: var(--brand-border) !important;
+  cursor: progress;
+}
 
 .mail-pager {
   display: inline-flex;
