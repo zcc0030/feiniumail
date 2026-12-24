@@ -4923,7 +4923,169 @@ function fmtIsoTime(iso) {
   return fmtFull(Math.floor(d.getTime() / 1000));
 }
 
-function openGoogleSetupModal(onAuthorized) {
+function renderOfficeErrorPage(stage, opts) {
+  if (!stage) return;
+  opts = opts || {};
+  var suiteName = opts.suiteName || '在线文档';
+  var reason = opts.reason || '当前页面无法在标签页内正常显示';
+  var externalUrl = opts.externalUrl || '';
+  var actAttr = opts.actAttr || 'data-go-act';
+  if (stage.classList && typeof stage.classList.remove === 'function') {
+    stage.classList.remove('is-frame');
+  }
+  var title = externalUrl
+    ? ('⚠️ 当前页面无法内嵌打开' + suiteName)
+    : ('⚠️ 打开' + suiteName + '失败');
+  var guideText = externalUrl
+    ? '浏览器可能拦截了跨站第三方登录 Cookie，或目标站点限制了内嵌显示。请点击下方「在独立窗口打开文档」直接查看与编辑；编辑保存后，回到本标签页顶部即可下载到本地、存到 NAS 或用附件回复 / 发信。'
+    : '请检查网络与授权配置后重试，或点击「查看配置教程」按步骤核对设置。';
+  stage.innerHTML =
+    '<div class="office-error-page">' +
+    '  <div class="office-error-card">' +
+    '    <h3>' + esc(title) + '</h3>' +
+    '    <div class="office-error-reason">' + esc(reason) + '</div>' +
+    '    <p>' + esc(guideText) + '</p>' +
+    '    <div class="office-error-actions">' +
+    (externalUrl
+      ? '      <a class="btn primary" href="' + esc(externalUrl) + '" target="_blank" rel="noopener">↗ 在独立窗口打开文档</a>'
+      : '') +
+    '      <button type="button" class="btn" ' + actAttr + '="retry">🔄 重新尝试内嵌打开</button>' +
+    '      <button type="button" class="btn ghost" ' + actAttr + '="open-setup">⚙️ 查看配置教程</button>' +
+    '    </div>' +
+    '  </div>' +
+    '</div>';
+}
+
+function mountOfficeIframe(stage, opts) {
+  opts = opts || {};
+  var noop = function () {};
+  if (!stage) return noop;
+  var embedUrl = opts.embedUrl || '';
+  var externalUrl = opts.externalUrl || embedUrl;
+  var suiteName = opts.suiteName || '在线文档';
+  var actAttr = opts.actAttr || 'data-go-act';
+  if (!embedUrl) {
+    renderOfficeErrorPage(stage, {
+      suiteName: suiteName,
+      reason: '未获取到有效的在线文档地址',
+      externalUrl: externalUrl,
+      actAttr: actAttr
+    });
+    return noop;
+  }
+
+  var settled = false;
+  var loadTimer = null;
+  var abortCtrl = (typeof AbortController === 'function') ? new AbortController() : null;
+
+  function clearWatchers() {
+    if (loadTimer) {
+      clearTimeout(loadTimer);
+      loadTimer = null;
+    }
+    if (abortCtrl) {
+      try { abortCtrl.abort(); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  function cleanup() {
+    settled = true;
+    clearWatchers();
+  }
+
+  function fail(reason) {
+    if (settled) return;
+    settled = true;
+    clearWatchers();
+    renderOfficeErrorPage(stage, {
+      suiteName: suiteName,
+      reason: reason,
+      externalUrl: externalUrl,
+      actAttr: actAttr
+    });
+  }
+
+  if (stage.classList && typeof stage.classList.add === 'function') {
+    stage.classList.add('is-frame');
+  }
+  stage.innerHTML = '';
+
+  var loadingEl = document.createElement('div');
+  loadingEl.className = 'office-frame-loading';
+  loadingEl.textContent = '正在内嵌加载' + suiteName + '，请稍候…';
+  stage.appendChild(loadingEl);
+
+  var iframe = document.createElement('iframe');
+  iframe.className = 'google-office-frame';
+  if (typeof iframe.setAttribute === 'function') {
+    iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
+    if (opts.referrerPolicy) iframe.setAttribute('referrerpolicy', opts.referrerPolicy);
+  } else {
+    iframe.allow = 'clipboard-read; clipboard-write; fullscreen';
+    if (opts.referrerPolicy) iframe.referrerPolicy = opts.referrerPolicy;
+  }
+
+  iframe.addEventListener('load', function () {
+    if (settled) return;
+    settled = true;
+    clearWatchers();
+    if (loadingEl && typeof loadingEl.remove === 'function') {
+      loadingEl.remove();
+    } else if (loadingEl && loadingEl.parentNode) {
+      loadingEl.parentNode.removeChild(loadingEl);
+    }
+  });
+  iframe.addEventListener('error', function () {
+    fail('浏览器内嵌窗口加载失败');
+  });
+
+  stage.appendChild(iframe);
+
+  loadTimer = setTimeout(function () {
+    fail('内嵌加载超时（15 秒未响应），可能是当前浏览器网络无法直连该文档服务或跨站连接被拦截');
+  }, 15000);
+  if (loadTimer && typeof loadTimer.unref === 'function') loadTimer.unref();
+
+  if (abortCtrl && typeof fetch === 'function' && /^https?:\/\//i.test(embedUrl)) {
+    try {
+      var probeOrigin = new URL(embedUrl).origin;
+      fetch(probeOrigin + '/favicon.ico', {
+        mode: 'no-cors',
+        cache: 'no-store',
+        signal: abortCtrl.signal
+      }).catch(function () {
+        if (settled || (abortCtrl && abortCtrl.signal && abortCtrl.signal.aborted)) return;
+        fail('当前浏览器无法直连 ' + probeOrigin + '，请检查浏览器网络/代理或在独立窗口中尝试打开');
+      });
+    } catch (e) { /* 忽略 URL 构造或探测异常 */ }
+  }
+
+  iframe.src = embedUrl;
+  if (typeof iframe.setAttribute === 'function') {
+    iframe.setAttribute('src', embedUrl);
+  }
+  return cleanup;
+}
+
+function openGoogleSetupTab(arg) {
+  var opts = (typeof arg === 'function') ? { onAuthorized: arg } : (arg || {});
+  var onAuthorized = typeof opts.onAuthorized === 'function' ? opts.onAuthorized : (typeof opts.onReady === 'function' ? opts.onReady : null);
+  var pendingName = opts.pendingName || '';
+
+  function buildPendingHtml(name) {
+    if (!name) return '';
+    return '<div class="setup-pending-banner">📄 待打开附件：<b>' + esc(name) + '</b> —— 完成下方配置与授权后，将自动跳转并内嵌打开该文档。</div>';
+  }
+
+  var existing = findWorkTabByKey('view:google-setup');
+  if (existing) {
+    existing._setupCtx = { onReady: onAuthorized, pendingName: pendingName };
+    var pBox = $('[data-gset="pendingBanner"]', existing.panel);
+    if (pBox) pBox.innerHTML = buildPendingHtml(pendingName);
+    activateWorkTab(existing.id);
+    return { id: existing.id, panel: existing.panel, reused: true };
+  }
+
   var pollTimer = null;
   var msgHandler = null;
   var activeAuthTab = 'device';
@@ -4938,275 +5100,303 @@ function openGoogleSetupModal(onAuthorized) {
     }
   }
 
-  openModal(
-    modalHeader('配置 Google 在线 Office 套件') +
-    '<div class="modal-body">' +
-    '  <div data-gset="statusBox"><div class="hint">正在读取当前配置状态…</div></div>' +
-    '  <details class="oauth-guide">' +
-    '    <summary>首次使用？展开 3 步获取免费 Google OAuth 凭据（仅需配置一次）</summary>' +
-    '    <ol>' +
-    '      <li>打开 <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>，创建项目并启用 <b>Google Drive API</b>。</li>' +
-    '      <li>在「OAuth 同意屏幕」中选择「外部」，添加你自己的 Gmail 为测试用户；权限范围仅申请最小非敏感权限 <code>drive.file</code>（无法访问你网盘里的其他文件）。</li>' +
-    '      <li>在「凭据 → 创建凭据 → OAuth 客户端 ID」中选择：<br>' +
-    '        · 推荐：<b>电视和输入受限设备 (TVs and Limited Input devices)</b>（局域网 IP 免回调地址，最省心）；<br>' +
-    '        · 或：<b>桌面应用 (Desktop app)</b> / <b>Web 应用</b>（使用下方「浏览器跳转 / 粘贴回调授权」）。创建后可下载 JSON 一键导入。</li>' +
-    '    </ol>' +
-    '  </details>' +
-    '  <div class="field-row" style="align-items:center;margin-bottom:8px">' +
-    '    <label class="btn small" style="flex:0 0 auto;cursor:pointer">📂 导入 client_secret_*.json<input data-gset="jsonFile" type="file" accept=".json,application/json" style="display:none"></label>' +
-    '    <span class="hint" style="margin:0">仅在本地浏览器解析提取 Client ID / Secret，不会上传原始 JSON 文件。</span>' +
-    '  </div>' +
-    '  <div class="field"><label>OAuth Client ID</label><input data-gset="clientId" type="text" placeholder="例如：1234567890-xxxx.apps.googleusercontent.com"></div>' +
-    '  <div class="field"><label>OAuth Client Secret</label><input data-gset="clientSecret" type="password" placeholder="已保存则留空保持不变"></div>' +
-    '  <div class="field-row">' +
-    '    <div class="field"><label>HTTP 代理地址（可选，国内 NAS 网络推荐）</label><input data-gset="proxyUrl" type="text" placeholder="例如：http://192.168.1.2:7890"></div>' +
-    '    <div class="field"><label>Google Drive 专用目录名</label><input data-gset="driveFolder" type="text" placeholder="FeiniuMail 在线编辑"></div>' +
-    '  </div>' +
-    '  <div class="field-row" style="align-items:flex-end">' +
-    '    <div class="field"><label>默认保存到 NAS 的子目录（位于 fnmail/mailbox/ 下）</label><input data-gset="saveSubfolder" type="text" placeholder="编辑保存"></div>' +
-    '    <div class="field" style="flex:0 0 auto"><button class="btn" data-gact="save-config">保存配置</button></div>' +
-    '  </div>' +
-    '  <div class="oauth-tabs">' +
-    '    <button type="button" class="is-active" data-gtab="device">方式一：设备码快捷授权（推荐，适配局域网 IP）</button>' +
-    '    <button type="button" data-gtab="web">方式二：浏览器跳转 / 粘贴回调授权（桌面或 Web 客户端）</button>' +
-    '  </div>' +
-    '  <div data-gpanel="device">' +
-    '    <div class="hint">适用于 Google Cloud「电视和输入受限设备」类型客户端：无需设置回调地址，用手机或电脑打开链接输入授权码即可完成绑定。若 Google 授权确认页出现权限复选框，请务必勾选「Google 云端硬盘」后再点继续。</div>' +
-    '    <div style="margin-top:8px"><button class="btn primary" data-gact="device-start">获取设备授权码</button></div>' +
-    '    <div data-gset="deviceBox"></div>' +
-    '  </div>' +
-    '  <div data-gpanel="web" style="display:none">' +
-    '    <div class="hint">若创建的是「桌面应用 (Desktop app)」请点击下方「生成桌面授权链接」；若创建的是「Web 应用」，请先把 <code>' + esc(location.origin + '/api/google/oauth/callback') + '</code> 加入 Google Cloud 授权重定向 URI，再点「自动回调授权」。若 Google 授权确认页出现权限复选框，请务必勾选「Google 云端硬盘」后再点继续。</div>' +
-    '    <div class="field-row" style="margin-top:8px;flex-wrap:wrap;gap:8px">' +
-    '      <button class="btn primary" data-gact="web-loopback" style="flex:0 0 auto">生成桌面授权链接（127.0.0.1 粘贴兑换）</button>' +
-    '      <button class="btn" data-gact="web-auto" style="flex:0 0 auto">使用当前地址自动回调授权</button>' +
-    '    </div>' +
-    '    <div data-gset="webLinkBox" style="margin-top:8px"></div>' +
-    '    <div class="field" style="margin-top:10px">' +
-    '      <label>授权完成后，粘贴浏览器跳转后的完整地址栏链接（或授权码）</label>' +
-    '      <div class="field-row">' +
-    '        <input data-gset="webCodeInput" type="text" placeholder="例如：http://127.0.0.1/?state=...&code=...">' +
-    '        <button class="btn primary" data-gact="web-exchange" style="flex:0 0 auto">确认绑定</button>' +
-    '      </div>' +
-    '    </div>' +
-    '  </div>' +
-    '</div>' +
-    '<div class="modal-foot">' +
-    '  <button class="btn danger" data-gact="disconnect" style="display:none">断开授权</button>' +
-    '  <div class="spacer"></div>' +
-    '  <button class="btn ghost" data-act="close-modal">关闭</button>' +
-    '</div>',
-    {
-      wide: true,
-      onClose: stopBackgroundWatchers,
-      onMount: function (wrapper) {
-        function gEl(name) { return $('[data-gset="' + name + '"]', wrapper); }
+  var opened = openWorkTab({
+    key: 'view:google-setup',
+    viewName: 'google-setup',
+    icon: '⚙️',
+    title: 'Google 文档配置教程',
+    cls: 'setup-guide-tab',
+    html:
+      '<div class="panel"><div class="setup-guide-wrap">' +
+      '  <div class="panel-head">' +
+      '    <h2>Google 在线文档配置教程</h2>' +
+      '    <span class="hint" style="margin:0">仅需配置一次，授权完成后打开附件将默认直接内嵌显示</span>' +
+      '    <div class="spacer"></div>' +
+      '    <button type="button" class="btn ghost small" data-tab-close-self="1">关闭教程页</button>' +
+      '  </div>' +
+      '  <div data-gset="pendingBanner">' + buildPendingHtml(pendingName) + '</div>' +
+      '  <div class="card" style="margin-bottom:14px"><div data-gset="statusBox"><div class="hint">正在读取当前配置状态…</div></div></div>' +
+      '  <div class="setup-step-box">' +
+      '    <h4>第一步：3 步获取免费 Google OAuth 凭据（仅需一次）</h4>' +
+      '    <ol>' +
+      '      <li>打开 <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Cloud Console</a>，创建项目并启用 <b>Google Drive API</b>。</li>' +
+      '      <li>在「OAuth 同意屏幕」中选择「外部」，添加你自己的 Gmail 为测试用户；权限范围仅申请最小非敏感权限 <code>drive.file</code>（无法访问你网盘里的其他文件）。</li>' +
+      '      <li>在「凭据 → 创建凭据 → OAuth 客户端 ID」中选择：<br>' +
+      '        · 推荐：<b>电视和输入受限设备 (TVs and Limited Input devices)</b>（局域网 IP 免回调地址，最省心）；<br>' +
+      '        · 或：<b>桌面应用 (Desktop app)</b> / <b>Web 应用</b>（使用下方「方式二：浏览器跳转 / 粘贴回调授权」）。创建后可下载 JSON 一键导入。</li>' +
+      '    </ol>' +
+      '  </div>' +
+      '  <div class="card">' +
+      '    <div class="card-title">第二步：填写或导入凭据</div>' +
+      '    <div class="field-row" style="align-items:center;margin-bottom:8px">' +
+      '      <label class="btn small" style="flex:0 0 auto;cursor:pointer">📂 导入 client_secret_*.json<input data-gset="jsonFile" type="file" accept=".json,application/json" style="display:none"></label>' +
+      '      <span class="hint" style="margin:0">仅在本地浏览器解析提取 Client ID / Secret，不会上传原始 JSON 文件。</span>' +
+      '    </div>' +
+      '    <div class="field"><label>OAuth Client ID</label><input data-gset="clientId" type="text" placeholder="例如：1234567890-xxxx.apps.googleusercontent.com"></div>' +
+      '    <div class="field"><label>OAuth Client Secret</label><input data-gset="clientSecret" type="password" placeholder="已保存则留空保持不变"></div>' +
+      '    <div class="field-row">' +
+      '      <div class="field"><label>HTTP 代理地址（可选，国内 NAS 网络推荐）</label><input data-gset="proxyUrl" type="text" placeholder="例如：http://192.168.1.2:7890"></div>' +
+      '      <div class="field"><label>Google Drive 专用目录名</label><input data-gset="driveFolder" type="text" placeholder="FeiniuMail 在线编辑"></div>' +
+      '    </div>' +
+      '    <div class="field-row" style="align-items:flex-end">' +
+      '      <div class="field"><label>默认保存到 NAS 的子目录（位于 fnmail/mailbox/ 下）</label><input data-gset="saveSubfolder" type="text" placeholder="编辑保存"></div>' +
+      '      <div class="field" style="flex:0 0 auto"><button type="button" class="btn" data-gact="save-config">保存配置</button></div>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div class="card" style="margin-top:14px">' +
+      '    <div class="card-title">第三步：完成账号授权</div>' +
+      '    <div class="oauth-tabs">' +
+      '      <button type="button" class="is-active" data-gtab="device">方式一：设备码快捷授权（推荐，适配局域网 IP）</button>' +
+      '      <button type="button" data-gtab="web">方式二：浏览器跳转 / 粘贴回调授权（桌面或 Web 客户端）</button>' +
+      '    </div>' +
+      '    <div data-gpanel="device">' +
+      '      <div class="hint">适用于 Google Cloud「电视和输入受限设备」类型客户端：无需设置回调地址，用手机或电脑打开链接输入授权码即可完成绑定。若 Google 授权确认页出现权限复选框，请务必勾选「Google 云端硬盘」后再点继续。</div>' +
+      '      <div style="margin-top:8px"><button type="button" class="btn primary" data-gact="device-start">获取设备授权码</button></div>' +
+      '      <div data-gset="deviceBox"></div>' +
+      '    </div>' +
+      '    <div data-gpanel="web" style="display:none">' +
+      '      <div class="hint">若创建的是「桌面应用 (Desktop app)」请点击下方「生成桌面授权链接」；若创建的是「Web 应用」，请先把 <code>' + esc(location.origin + '/api/google/oauth/callback') + '</code> 加入 Google Cloud 授权重定向 URI，再点「自动回调授权」。若 Google 授权确认页出现权限复选框，请务必勾选「Google 云端硬盘」后再点继续。</div>' +
+      '      <div class="field-row" style="margin-top:8px;flex-wrap:wrap;gap:8px">' +
+      '        <button type="button" class="btn primary" data-gact="web-loopback" style="flex:0 0 auto">生成桌面授权链接（127.0.0.1 粘贴兑换）</button>' +
+      '        <button type="button" class="btn" data-gact="web-auto" style="flex:0 0 auto">使用当前地址自动回调授权</button>' +
+      '      </div>' +
+      '      <div data-gset="webLinkBox" style="margin-top:8px"></div>' +
+      '      <div class="field" style="margin-top:10px">' +
+      '        <label>授权完成后，粘贴浏览器跳转后的完整地址栏链接（或授权码）</label>' +
+      '        <div class="field-row">' +
+      '          <input data-gset="webCodeInput" type="text" placeholder="例如：http://127.0.0.1/?state=...&code=...">' +
+      '          <button type="button" class="btn primary" data-gact="web-exchange" style="flex:0 0 auto">确认绑定</button>' +
+      '        </div>' +
+      '      </div>' +
+      '    </div>' +
+      '    <div class="setup-guide-foot">' +
+      '      <button type="button" class="btn danger" data-gact="disconnect" style="display:none">断开授权</button>' +
+      '      <div class="spacer"></div>' +
+      '      <button type="button" class="btn ghost" data-tab-close-self="1">返回</button>' +
+      '    </div>' +
+      '  </div>' +
+      '</div></div>',
+    onClose: stopBackgroundWatchers,
+    onMount: function (wrapper, tabId) {
+      var tabEntry = getWorkTab(tabId);
+      if (tabEntry) tabEntry._setupCtx = { onReady: onAuthorized, pendingName: pendingName };
 
-        function applyStatus(g) {
-          updateGoogleStatusState(g);
-          var box = gEl('statusBox');
-          if (box) box.innerHTML = googleStatusHtml(g);
-          if (gEl('clientId') && !gEl('clientId').value && g.client_id) gEl('clientId').value = g.client_id;
-          if (gEl('clientSecret')) {
-            gEl('clientSecret').placeholder = g.has_client_secret ? '已加密保存，留空保持不变' : '请输入 Client Secret';
-          }
-          if (gEl('proxyUrl') && !gEl('proxyUrl').value && g.proxy_url) gEl('proxyUrl').value = g.proxy_url;
-          if (gEl('driveFolder') && !gEl('driveFolder').value) gEl('driveFolder').value = g.drive_folder_name || 'FeiniuMail 在线编辑';
-          if (gEl('saveSubfolder') && !gEl('saveSubfolder').value) gEl('saveSubfolder').value = g.default_save_subfolder || '编辑保存';
-          var disBtn = $('[data-gact="disconnect"]', wrapper);
-          if (disBtn) disBtn.style.display = g.authorized ? '' : 'none';
+      function gEl(name) { return $('[data-gset="' + name + '"]', wrapper); }
+
+      function applyStatus(g) {
+        updateGoogleStatusState(g);
+        var box = gEl('statusBox');
+        if (box) box.innerHTML = googleStatusHtml(g);
+        if (gEl('clientId') && !gEl('clientId').value && g.client_id) gEl('clientId').value = g.client_id;
+        if (gEl('clientSecret')) {
+          gEl('clientSecret').placeholder = g.has_client_secret ? '已加密保存，留空保持不变' : '请输入 Client Secret';
         }
+        if (gEl('proxyUrl') && !gEl('proxyUrl').value && g.proxy_url) gEl('proxyUrl').value = g.proxy_url;
+        if (gEl('driveFolder') && !gEl('driveFolder').value) gEl('driveFolder').value = g.drive_folder_name || 'FeiniuMail 在线编辑';
+        if (gEl('saveSubfolder') && !gEl('saveSubfolder').value) gEl('saveSubfolder').value = g.default_save_subfolder || '编辑保存';
+        var disBtn = $('[data-gact="disconnect"]', wrapper);
+        if (disBtn) disBtn.style.display = g.authorized ? '' : 'none';
+      }
 
-        function saveCurrentConfig() {
-          var body = {
-            client_id: gEl('clientId').value.trim(),
-            proxy_url: gEl('proxyUrl').value.trim(),
-            drive_folder_name: gEl('driveFolder').value.trim() || 'FeiniuMail 在线编辑',
-            default_save_subfolder: gEl('saveSubfolder').value.trim() || '编辑保存'
-          };
-          var secretVal = gEl('clientSecret').value.trim();
-          if (secretVal) body.client_secret = secretVal;
-          return api('/api/google/config', { method: 'POST', body: body }).then(function (data) {
-            gEl('clientSecret').value = '';
-            applyStatus(data.google);
-            return data.google;
-          });
-        }
-
-        function finishAuthorized(g) {
-          stopBackgroundWatchers();
-          applyStatus(g);
-          toast('Google 账号授权成功' + (g.user_email ? '：' + g.user_email : ''), 'ok');
-          closeModal();
-          if (typeof onAuthorized === 'function') onAuthorized(g);
-        }
-
-        function switchTab(name) {
-          activeAuthTab = name;
-          $$('[data-gtab]', wrapper).forEach(function (b) {
-            b.classList.toggle('is-active', b.dataset.gtab === name);
-          });
-          $$('[data-gpanel]', wrapper).forEach(function (p) {
-            p.style.display = p.dataset.gpanel === name ? '' : 'none';
-          });
-        }
-
-        api('/api/google/status').then(function (data) { applyStatus(data.google || {}); }).catch(function (err) {
-          toast(err.message, 'err');
-        });
-
-        var jsonInput = gEl('jsonFile');
-        if (jsonInput) {
-          jsonInput.addEventListener('change', function () {
-            var file = jsonInput.files && jsonInput.files[0];
-            if (!file) return;
-            var reader = new FileReader();
-            reader.onload = function () {
-              try {
-                var obj = JSON.parse(String(reader.result || '{}'));
-                var sec = obj.installed || obj.web || obj;
-                if (!sec || !sec.client_id) throw new Error('未在 JSON 中找到 client_id 字段');
-                gEl('clientId').value = String(sec.client_id).trim();
-                if (sec.client_secret) gEl('clientSecret').value = String(sec.client_secret).trim();
-                if (obj.installed) switchTab('web');
-                toast('已导入 OAuth 凭据，请点击「保存配置」或直接开始授权', 'ok');
-              } catch (err) {
-                toast('JSON 解析失败：' + err.message, 'err');
-              }
-              jsonInput.value = '';
-            };
-            reader.readAsText(file);
-          });
-        }
-
-        if (typeof window !== 'undefined' && window.addEventListener) {
-          msgHandler = function (event) {
-            if (event.origin !== location.origin) return;
-            var data = event.data;
-            if (!data || data.type !== 'fnmail-google-auth') return;
-            if (data.ok) {
-              api('/api/google/status').then(function (res) { finishAuthorized(res.google || {}); }).catch(function () {});
-            } else {
-              toast(data.message || 'Google 授权失败', 'err');
-            }
-          };
-          window.addEventListener('message', msgHandler);
-        }
-
-        wrapper.addEventListener('click', function (event) {
-          var tabBtn = event.target.closest('[data-gtab]');
-          if (tabBtn) { switchTab(tabBtn.dataset.gtab); return; }
-
-          var actBtn = event.target.closest('[data-gact]');
-          if (!actBtn) return;
-          var act = actBtn.dataset.gact;
-
-          if (act === 'save-config') {
-            saveCurrentConfig().then(function () { toast('Google Office 配置已保存', 'ok'); })
-              .catch(function (err) { toast(err.message, 'err'); });
-            return;
-          }
-
-          if (act === 'disconnect') {
-            confirmBox('断开 Google 授权', '确定要断开当前 Google 账号授权吗？本地邮件与已保存到 NAS 的文件不会受影响。', function () {
-              api('/api/google/disconnect', { method: 'POST', body: {} }).then(function (data) {
-                applyStatus(data.google || {});
-                toast('已断开 Google 授权', 'ok');
-              }).catch(function (err) { toast(err.message, 'err'); });
-            });
-            return;
-          }
-
-          if (act === 'device-start') {
-            stopBackgroundWatchers();
-            saveCurrentConfig().then(function () {
-              return api('/api/google/oauth/device/start', { method: 'POST', body: {} });
-            }).then(function (info) {
-              var box = gEl('deviceBox');
-              if (box) {
-                box.innerHTML =
-                  '<div class="oauth-code-box">' +
-                  '  <div class="hint" style="margin:0">请打开下面链接并输入授权码完成绑定（等待确认中…）</div>' +
-                  '  <div class="oauth-user-code">' + esc(info.user_code) + '</div>' +
-                  '  <a class="btn primary" href="' + esc(info.verification_url) + '" target="_blank" rel="noopener">↗ 打开 ' + esc(info.verification_url) + '</a>' +
-                  '  <div data-gset="pollStatus" class="hint" style="margin-top:8px">正在自动等待你的 Google 账号确认…</div>' +
-                  '</div>';
-              }
-              var intervalMs = Math.max(3, Number(info.interval || 5)) * 1000;
-              pollTimer = setInterval(function () {
-                api('/api/google/oauth/device/poll', { method: 'POST', body: { device_code: info.device_code } })
-                  .then(function (res) {
-                    if (res.status === 'authorized') {
-                      finishAuthorized(res.google || {});
-                      return;
-                    }
-                    var pStatus = gEl('pollStatus');
-                    if (pStatus) {
-                      pStatus.textContent = res.status === 'slow_down'
-                        ? 'Google 要求放慢查询频率，仍在等待授权确认…'
-                        : '正在自动等待你在 Google 页面完成授权确认…';
-                    }
-                  })
-                  .catch(function (err) {
-                    stopBackgroundWatchers();
-                    var pStatus = gEl('pollStatus');
-                    if (pStatus) pStatus.textContent = '授权已停止：' + err.message;
-                    toast(err.message, 'err');
-                  });
-              }, intervalMs);
-            }).catch(function (err) {
-              toast(err.message, 'err');
-            });
-            return;
-          }
-
-          if (act === 'web-loopback' || act === 'web-auto') {
-            var redirectUri = act === 'web-auto'
-              ? (location.origin + '/api/google/oauth/callback')
-              : 'http://127.0.0.1';
-            saveCurrentConfig().then(function () {
-              return api('/api/google/oauth/web/start', { method: 'POST', body: { redirect_uri: redirectUri } });
-            }).then(function (res) {
-              lastWebState = res.state || '';
-              lastWebRedirect = res.redirect_uri || redirectUri;
-              var box = gEl('webLinkBox');
-              if (box) {
-                box.innerHTML = '<div class="hint" style="margin:0">' +
-                  '已生成授权链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开 Google 授权页</a>' +
-                  (act === 'web-loopback'
-                    ? '。授权后浏览器会跳转到无法访问的 <code>http://127.0.0.1/?state=...&code=...</code>，这是正常现象，请直接复制<b>完整地址栏链接</b>粘贴到下方输入框并点「确认绑定」。'
-                    : '。授权完成后窗口会自动通知本页并关闭。') +
-                  '</div>';
-              }
-              try { window.open(res.auth_url, '_blank', 'noopener'); } catch (e) { /* 忽略弹窗拦截 */ }
-            }).catch(function (err) {
-              toast(err.message, 'err');
-            });
-            return;
-          }
-
-          if (act === 'web-exchange') {
-            var rawInput = (gEl('webCodeInput') && gEl('webCodeInput').value.trim()) || '';
-            if (!rawInput) { toast('请先粘贴授权后的回调链接或授权码', 'err'); return; }
-            api('/api/google/oauth/web/exchange', {
-              method: 'POST',
-              body: {
-                code_or_url: rawInput,
-                redirect_uri: lastWebRedirect || '',
-                state: lastWebState || '',
-                verify_state: true
-              }
-            }).then(function (data) {
-              finishAuthorized(data.google || {});
-            }).catch(function (err) {
-              toast(err.message, 'err');
-            });
-          }
+      function saveCurrentConfig() {
+        var body = {
+          client_id: (gEl('clientId') && gEl('clientId').value.trim()) || '',
+          proxy_url: (gEl('proxyUrl') && gEl('proxyUrl').value.trim()) || '',
+          drive_folder_name: (gEl('driveFolder') && gEl('driveFolder').value.trim()) || 'FeiniuMail 在线编辑',
+          default_save_subfolder: (gEl('saveSubfolder') && gEl('saveSubfolder').value.trim()) || '编辑保存'
+        };
+        var secretVal = gEl('clientSecret') ? gEl('clientSecret').value.trim() : '';
+        if (secretVal) body.client_secret = secretVal;
+        return api('/api/google/config', { method: 'POST', body: body }).then(function (data) {
+          if (gEl('clientSecret')) gEl('clientSecret').value = '';
+          applyStatus(data.google);
+          return data.google;
         });
       }
+
+      function finishAuthorized(g) {
+        stopBackgroundWatchers();
+        applyStatus(g);
+        toast('Google 账号授权成功' + (g.user_email ? '：' + g.user_email : ''), 'ok');
+        var cur = getWorkTab(tabId);
+        var cb = (cur && cur._setupCtx && typeof cur._setupCtx.onReady === 'function')
+          ? cur._setupCtx.onReady
+          : null;
+        if (cur && cur._setupCtx) cur._setupCtx.onReady = null;
+        if (cb) {
+          closeWorkTab(tabId);
+          cb(g);
+        }
+      }
+
+      function switchTab(name) {
+        activeAuthTab = name;
+        $$('[data-gtab]', wrapper).forEach(function (b) {
+          b.classList.toggle('is-active', b.dataset.gtab === name);
+        });
+        $$('[data-gpanel]', wrapper).forEach(function (p) {
+          p.style.display = p.dataset.gpanel === name ? '' : 'none';
+        });
+      }
+
+      api('/api/google/status').then(function (data) { applyStatus(data.google || {}); }).catch(function (err) {
+        toast(err.message, 'err');
+      });
+
+      var jsonInput = gEl('jsonFile');
+      if (jsonInput) {
+        jsonInput.addEventListener('change', function () {
+          var file = jsonInput.files && jsonInput.files[0];
+          if (!file) return;
+          var reader = new FileReader();
+          reader.onload = function () {
+            try {
+              var obj = JSON.parse(String(reader.result || '{}'));
+              var sec = obj.installed || obj.web || obj;
+              if (!sec || !sec.client_id) throw new Error('未在 JSON 中找到 client_id 字段');
+              gEl('clientId').value = String(sec.client_id).trim();
+              if (sec.client_secret) gEl('clientSecret').value = String(sec.client_secret).trim();
+              if (obj.installed) switchTab('web');
+              toast('已导入 OAuth 凭据，请点击「保存配置」或直接开始授权', 'ok');
+            } catch (err) {
+              toast('JSON 解析失败：' + err.message, 'err');
+            }
+            jsonInput.value = '';
+          };
+          reader.readAsText(file);
+        });
+      }
+
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        msgHandler = function (event) {
+          if (event.origin !== location.origin) return;
+          var data = event.data;
+          if (!data || data.type !== 'fnmail-google-auth') return;
+          if (data.ok) {
+            api('/api/google/status').then(function (res) { finishAuthorized(res.google || {}); }).catch(function () {});
+          } else {
+            toast(data.message || 'Google 授权失败', 'err');
+          }
+        };
+        window.addEventListener('message', msgHandler);
+      }
+
+      wrapper.addEventListener('click', function (event) {
+        var tabBtn = event.target.closest('[data-gtab]');
+        if (tabBtn) { switchTab(tabBtn.dataset.gtab); return; }
+
+        var actBtn = event.target.closest('[data-gact]');
+        if (!actBtn) return;
+        var act = actBtn.dataset.gact;
+
+        if (act === 'save-config') {
+          saveCurrentConfig().then(function () { toast('Google Office 配置已保存', 'ok'); })
+            .catch(function (err) { toast(err.message, 'err'); });
+          return;
+        }
+
+        if (act === 'disconnect') {
+          confirmBox('断开 Google 授权', '确定要断开当前 Google 账号授权吗？本地邮件与已保存到 NAS 的文件不会受影响。', function () {
+            api('/api/google/disconnect', { method: 'POST', body: {} }).then(function (data) {
+              applyStatus(data.google || {});
+              toast('已断开 Google 授权', 'ok');
+            }).catch(function (err) { toast(err.message, 'err'); });
+          });
+          return;
+        }
+
+        if (act === 'device-start') {
+          stopBackgroundWatchers();
+          saveCurrentConfig().then(function () {
+            return api('/api/google/oauth/device/start', { method: 'POST', body: {} });
+          }).then(function (info) {
+            var box = gEl('deviceBox');
+            if (box) {
+              box.innerHTML =
+                '<div class="oauth-code-box">' +
+                '  <div class="hint" style="margin:0">请打开下面链接并输入授权码完成绑定（等待确认中…）</div>' +
+                '  <div class="oauth-user-code">' + esc(info.user_code) + '</div>' +
+                '  <a class="btn primary" href="' + esc(info.verification_url) + '" target="_blank" rel="noopener">↗ 打开 ' + esc(info.verification_url) + '</a>' +
+                '  <div data-gset="pollStatus" class="hint" style="margin-top:8px">正在自动等待你的 Google 账号确认…</div>' +
+                '</div>';
+            }
+            var intervalMs = Math.max(3, Number(info.interval || 5)) * 1000;
+            pollTimer = setInterval(function () {
+              api('/api/google/oauth/device/poll', { method: 'POST', body: { device_code: info.device_code } })
+                .then(function (res) {
+                  if (res.status === 'authorized') {
+                    finishAuthorized(res.google || {});
+                    return;
+                  }
+                  var pStatus = gEl('pollStatus');
+                  if (pStatus) {
+                    pStatus.textContent = res.status === 'slow_down'
+                      ? 'Google 要求放慢查询频率，仍在等待授权确认…'
+                      : '正在自动等待你在 Google 页面完成授权确认…';
+                  }
+                })
+                .catch(function (err) {
+                  stopBackgroundWatchers();
+                  var pStatus = gEl('pollStatus');
+                  if (pStatus) pStatus.textContent = '授权已停止：' + err.message;
+                  toast(err.message, 'err');
+                });
+            }, intervalMs);
+          }).catch(function (err) {
+            toast(err.message, 'err');
+          });
+          return;
+        }
+
+        if (act === 'web-loopback' || act === 'web-auto') {
+          var redirectUri = act === 'web-auto'
+            ? (location.origin + '/api/google/oauth/callback')
+            : 'http://127.0.0.1';
+          saveCurrentConfig().then(function () {
+            return api('/api/google/oauth/web/start', { method: 'POST', body: { redirect_uri: redirectUri } });
+          }).then(function (res) {
+            lastWebState = res.state || '';
+            lastWebRedirect = res.redirect_uri || redirectUri;
+            var box = gEl('webLinkBox');
+            if (box) {
+              box.innerHTML = '<div class="hint" style="margin:0">' +
+                '已生成授权链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开 Google 授权页</a>' +
+                (act === 'web-loopback'
+                  ? '。授权后浏览器会跳转到无法访问的 <code>http://127.0.0.1/?state=...&code=...</code>，这是正常现象，请直接复制<b>完整地址栏链接</b>粘贴到下方输入框并点「确认绑定」。'
+                  : '。授权完成后窗口会自动通知本页并关闭。') +
+                '</div>';
+            }
+            try { window.open(res.auth_url, '_blank', 'noopener'); } catch (e) { /* 忽略弹窗拦截 */ }
+          }).catch(function (err) {
+            toast(err.message, 'err');
+          });
+          return;
+        }
+
+        if (act === 'web-exchange') {
+          var rawInput = (gEl('webCodeInput') && gEl('webCodeInput').value.trim()) || '';
+          if (!rawInput) { toast('请先粘贴授权后的回调链接或授权码', 'err'); return; }
+          api('/api/google/oauth/web/exchange', {
+            method: 'POST',
+            body: {
+              code_or_url: rawInput,
+              redirect_uri: lastWebRedirect || '',
+              state: lastWebState || '',
+              verify_state: true
+            }
+          }).then(function (data) {
+            finishAuthorized(data.google || {});
+          }).catch(function (err) {
+            toast(err.message, 'err');
+          });
+        }
+      });
     }
-  );
+  });
+  return opened;
 }
+
+var openGoogleSetupModal = openGoogleSetupTab;
 
 function openGoogleSaveNasModal(sessionData, exportExt, exportFilename, onSaved) {
   var defaultSub = (sessionData && sessionData.default_save_subfolder) ||
@@ -5277,16 +5467,27 @@ function openGoogleOfficeTab(opts) {
   var label = opts.name || '附件';
   if (!messageId || partIndex === undefined || partIndex === null) {
     toast('缺少原邮件附件信息，无法启动 Google 在线编辑', 'err');
-    return;
+    return null;
   }
 
   var knownGoogle = state.boot && state.boot.google;
   if (knownGoogle && !knownGoogle.authorized) {
-    openGoogleSetupModal(function () { openGoogleOfficeTab(opts); });
-    return;
+    openGoogleSetupTab({
+      pendingName: label,
+      onAuthorized: function () { openGoogleOfficeTab(opts); }
+    });
+    return null;
   }
 
   var tabKey = 'google-office:' + messageId + ':' + partIndex;
+  var embedCleanup = null;
+  function cleanupEmbed() {
+    if (embedCleanup) {
+      try { embedCleanup(); } catch (e) { /* 忽略 */ }
+      embedCleanup = null;
+    }
+  }
+
   var opened = openWorkTab({
     key: tabKey,
     icon: '☁️',
@@ -5302,9 +5503,9 @@ function openGoogleOfficeTab(opts) {
       '  <div class="spacer"></div>' +
       '</div>' +
       '<div class="google-stage"><div class="preview-status">正在连接 Google Drive 并转换文档格式，请稍候…</div></div>',
+    onClose: cleanupEmbed,
     onMount: function (panel, tabId) {
       var sessionData = null;
-      var viewMode = 'deck';
       var lastSaved = null;
 
       function goEl(name) { return $('[data-go-el="' + name + '"]', panel); }
@@ -5320,58 +5521,19 @@ function openGoogleOfficeTab(opts) {
       function renderStage() {
         var stage = $('.google-stage', panel);
         if (!stage || !sessionData) return;
+        cleanupEmbed();
         var s = sessionData.session;
-        stage.classList.toggle('is-frame', viewMode !== 'deck');
-        $$('[data-go-view]', panel).forEach(function (b) {
-          b.classList.toggle('is-active', b.dataset.goView === viewMode);
+        var externalUrl = s.edit_url || s.preview_url || '';
+        var embedUrl = s.edit_url
+          ? (s.edit_url + (s.edit_url.indexOf('?') >= 0 ? '&' : '?') + 'embedded=true')
+          : (s.preview_url || '');
+        embedCleanup = mountOfficeIframe(stage, {
+          suiteName: ' Google 在线文档',
+          embedUrl: embedUrl,
+          externalUrl: externalUrl,
+          referrerPolicy: 'no-referrer',
+          actAttr: 'data-go-act'
         });
-
-        if (viewMode === 'preview') {
-          stage.innerHTML =
-            '<div class="google-frame-tip">' +
-            '  <span>当前为内嵌只读预览视图。若浏览器拦截跨站 Cookie 导致无法显示，请点击右侧在新窗口打开完整编辑器。</span>' +
-            '  <div class="spacer"></div>' +
-            '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开完整 Google 编辑器</a>' +
-            '</div>' +
-            '<iframe class="google-office-frame" referrerpolicy="no-referrer" src="' + esc(s.preview_url) + '"></iframe>';
-          return;
-        }
-        if (viewMode === 'edit') {
-          stage.innerHTML =
-            '<div class="google-frame-tip">' +
-            '  <span>提示：Google Docs/Sheets/Slides 完整编辑器限制了跨域 iframe 嵌入，在局域网 HTTP 下可能无法读取登录态；若提示登录或空白，请改用「新窗口打开完整 Google 编辑器」。</span>' +
-            '  <div class="spacer"></div>' +
-            '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开完整 Google 编辑器</a>' +
-            '</div>' +
-            '<iframe class="google-office-frame" referrerpolicy="no-referrer" src="' + esc(s.edit_url + '?embedded=true') + '"></iframe>';
-          return;
-        }
-
-        var savedHtml = '';
-        if (lastSaved) {
-          savedHtml =
-            '<div class="google-saved-banner">' +
-            '  <span>✅ 已保存到 NAS：<code>fnmail/mailbox/' + esc(lastSaved.rel_path) + '</code>（' + esc(fmtSize(lastSaved.size)) + '）</span>' +
-            '  <div class="spacer"></div>' +
-            '  <button class="btn small" data-go-act="open-nas-file">用 NAS 默认应用打开</button>' +
-            '</div>';
-        }
-        stage.innerHTML =
-          '<div class="google-launch-card">' +
-          '  <h4>' + esc(s.google_icon || '☁️') + ' ' + esc(s.orig_filename) + '</h4>' +
-          '  <p>已转换为 <b>' + esc(s.google_kind_label) + '</b> 并保存在你的 Google Drive 专属目录中。Google 编辑器会自动实时保存你的每一次修改。</p>' +
-          '  <ol class="google-launch-steps">' +
-          '    <li>点击下方「在新窗口打开完整 Google 编辑器」进行在线预览与编辑（避免浏览器拦截跨域 iframe Cookie）。</li>' +
-          '    <li>编辑完成后回到本标签页，直接在上方工具栏选择导出格式并点击：<b>保存到本地</b>、<b>存到 NAS</b> 或展开 <b>作为附件发信</b>。</li>' +
-          '    <li>无需再使用云端副本时，可在右上角「⋯ 更多」中选择「删除云端副本」释放 Google Drive 空间。</li>' +
-          '  </ol>' +
-          '  <div class="google-launch-btns">' +
-          '    <a class="btn primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 在新窗口打开完整 Google 编辑器</a>' +
-          '    <button class="btn" data-go-view="preview">👁 切换到内嵌预览视图</button>' +
-          '    <button class="btn ghost" data-go-act="sync">🔄 刷新云端修改时间</button>' +
-          '  </div>' +
-          savedHtml +
-          '</div>';
       }
 
       function renderWorkspace(data) {
@@ -5395,11 +5557,6 @@ function openGoogleOfficeTab(opts) {
           '  <strong data-go-el="docTitle" title="' + esc(s.orig_filename) + '">' + esc(s.orig_filename) + '</strong>' +
           '</div>' +
           '<span class="google-meta" data-go-el="metaText">' + esc(metaPieces.join(' · ')) + '</span>' +
-          '<div class="google-view-switch">' +
-          '  <button type="button" data-go-view="deck">面板</button>' +
-          '  <button type="button" data-go-view="preview">预览</button>' +
-          '  <button type="button" data-go-view="edit">内嵌</button>' +
-          '</div>' +
           '<div class="spacer"></div>' +
           '<div class="google-export-inline">' +
           '  <select data-go-el="exportFmt" title="导出格式">' +
@@ -5409,9 +5566,9 @@ function openGoogleOfficeTab(opts) {
           '  </select>' +
           '  <input data-go-el="exportName" type="text" value="' + esc(defName) + '" title="导出文件名">' +
           '</div>' +
-          '<a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 打开编辑器</a>' +
           '<button type="button" class="btn small netease-outline" data-go-act="download">⬇ 保存到本地</button>' +
           '<button type="button" class="btn small" data-go-act="save-nas">💾 存到 NAS</button>' +
+          '<button type="button" class="btn small" data-go-el="openNasBtn" data-go-act="open-nas-file" style="' + (lastSaved ? '' : 'display:none') + '">📂 用 NAS 打开</button>' +
           '<div class="dd-wrap is-right">' +
           '  <button type="button" class="btn small" data-dd-toggle="1">✉ 用附件回复 / 发信 <span class="dd-caret">▾</span></button>' +
           '  <div class="dd-menu">' +
@@ -5420,11 +5577,14 @@ function openGoogleOfficeTab(opts) {
           '    <button type="button" class="dd-item" data-go-act="new-mail">✉ 发起新邮件</button>' +
           '  </div>' +
           '</div>' +
+          '<button type="button" class="btn small ghost" data-go-act="embed-error">内嵌打不开？</button>' +
           '<div class="dd-wrap is-right">' +
           '  <button type="button" class="btn small" data-dd-toggle="1" title="更多操作">⋯ 更多 <span class="dd-caret">▾</span></button>' +
           '  <div class="dd-menu">' +
+          '    <a class="dd-item" href="' + esc(s.edit_url || s.preview_url || '') + '" target="_blank" rel="noopener">↗ 在独立窗口打开</a>' +
           '    <button type="button" class="dd-item" data-go-act="sync">🔄 同步云端状态</button>' +
           '    <button type="button" class="dd-item" data-go-act="reupload">⤴ 重新上传原附件</button>' +
+          '    <button type="button" class="dd-item" data-go-act="open-setup">⚙️ Google 配置教程</button>' +
           '    <div class="dd-sep"></div>' +
           '    <button type="button" class="dd-item danger" data-go-act="delete-cloud">🗑 删除云端副本</button>' +
           '  </div>' +
@@ -5440,7 +5600,21 @@ function openGoogleOfficeTab(opts) {
         renderStage();
       }
 
+      function redirectToSetup(cb) {
+        if (!state.boot) state.boot = {};
+        if (state.boot.google) state.boot.google.authorized = false;
+        cleanupEmbed();
+        if (!sessionData) {
+          closeWorkTab(tabId);
+        }
+        openGoogleSetupTab({
+          pendingName: label,
+          onAuthorized: cb || function () { openGoogleOfficeTab(opts); }
+        });
+      }
+
       function loadSession(forceNew) {
+        cleanupEmbed();
         var stage = $('.google-stage', panel);
         if (stage) {
           stage.classList.remove('is-frame');
@@ -5453,15 +5627,17 @@ function openGoogleOfficeTab(opts) {
           renderWorkspace(data);
         }).catch(function (err) {
           if (err && err.status === 401) {
-            openGoogleSetupModal(function () { loadSession(forceNew); });
+            redirectToSetup(sessionData ? function () { loadSession(forceNew); } : null);
+            toast(err.message || '请先完成 Google 账号授权配置', 'err');
+            return;
           }
           if (stage) {
-            stage.innerHTML =
-              '<div class="preview-status err">' + esc(err.message || '打开 Google 在线文档失败') +
-              '<div style="margin-top:12px">' +
-              '  <button class="btn small primary" data-go-act="open-setup">检查 Google 授权配置</button> ' +
-              '  <button class="btn small" data-go-act="retry">重试</button>' +
-              '</div></div>';
+            renderOfficeErrorPage(stage, {
+              suiteName: ' Google 在线文档',
+              reason: err.message || '打开 Google 在线文档失败',
+              externalUrl: (sessionData && sessionData.session && (sessionData.session.edit_url || sessionData.session.preview_url)) || '',
+              actAttr: 'data-go-act'
+            });
           }
           toast(err.message, 'err');
         });
@@ -5518,19 +5694,35 @@ function openGoogleOfficeTab(opts) {
       }
 
       panel.addEventListener('click', function (event) {
-        var viewBtn = event.target.closest('[data-go-view]');
-        if (viewBtn && sessionData) {
-          viewMode = viewBtn.dataset.goView;
-          renderStage();
-          return;
-        }
         var actBtn = event.target.closest('[data-go-act]');
         if (!actBtn) return;
         var act = actBtn.dataset.goAct;
-        if (act === 'open-setup') { openGoogleSetupModal(function () { loadSession(false); }); return; }
-        if (act === 'retry') { loadSession(false); return; }
+        if (act === 'open-setup') {
+          openGoogleSetupTab({
+            pendingName: label,
+            onAuthorized: function () { loadSession(false); }
+          });
+          return;
+        }
+        if (act === 'retry') {
+          if (sessionData) renderStage();
+          else loadSession(false);
+          return;
+        }
         if (!sessionData) return;
 
+        if (act === 'embed-error') {
+          cleanupEmbed();
+          var stg = $('.google-stage', panel);
+          var s = sessionData.session;
+          renderOfficeErrorPage(stg, {
+            suiteName: ' Google 在线文档',
+            reason: '浏览器拦截了跨站第三方登录 Cookie，或目标页面拒绝在 iframe 中内嵌显示',
+            externalUrl: s.edit_url || s.preview_url || '',
+            actAttr: 'data-go-act'
+          });
+          return;
+        }
         if (act === 'sync') {
           api('/api/google/sessions/' + sessionData.session.id + '?sync=1').then(function (data) {
             renderWorkspace(data);
@@ -5562,7 +5754,8 @@ function openGoogleOfficeTab(opts) {
           var sExp = currentExport();
           openGoogleSaveNasModal(sessionData, sExp.format, sExp.filename, function (res) {
             lastSaved = res;
-            if (viewMode === 'deck') renderStage();
+            var openNasBtn = goEl('openNasBtn');
+            if (openNasBtn) openNasBtn.style.display = '';
           });
           return;
         }
@@ -5593,15 +5786,20 @@ function openGoogleOfficeTab(opts) {
         api('/api/google/status').then(function (res) {
           updateGoogleStatusState(res.google || {});
           if (!res.google || !res.google.authorized) {
-            openGoogleSetupModal(function () { loadSession(false); });
-            var stage = $('.google-stage', panel);
-            if (stage) {
-              stage.innerHTML = '<div class="preview-status">请先在弹出的窗口中完成 Google 账号授权配置。</div>';
-            }
+            redirectToSetup(function () { openGoogleOfficeTab(opts); });
             return;
           }
           loadSession(false);
         }).catch(function (err) {
+          var stage = $('.google-stage', panel);
+          if (stage) {
+            renderOfficeErrorPage(stage, {
+              suiteName: ' Google 在线文档',
+              reason: err.message || '读取 Google 配置状态失败',
+              externalUrl: '',
+              actAttr: 'data-go-act'
+            });
+          }
           toast(err.message, 'err');
         });
       } else {
@@ -5615,7 +5813,7 @@ function openGoogleOfficeTab(opts) {
 if (typeof window !== 'undefined') {
   window.FnmailGoogleOffice = {
     open: openGoogleOfficeTab,
-    openSetup: openGoogleSetupModal
+    openSetup: openGoogleSetupTab
   };
 }
 
@@ -5715,7 +5913,25 @@ function loadWpsJsSdk(sdkUrl) {
   });
 }
 
-function openWpsSetupModal(onReady) {
+function openWpsSetupTab(arg) {
+  var opts = (typeof arg === 'function') ? { onReady: arg } : (arg || {});
+  var onReady = typeof opts.onReady === 'function' ? opts.onReady : (typeof opts.onAuthorized === 'function' ? opts.onAuthorized : null);
+  var pendingName = opts.pendingName || '';
+
+  function buildPendingHtml(name) {
+    if (!name) return '';
+    return '<div class="setup-pending-banner">📄 待打开附件：<b>' + esc(name) + '</b> —— 完成下方配置与登录后，将自动跳转并内嵌打开该文档。</div>';
+  }
+
+  var existing = findWorkTabByKey('view:wps-setup');
+  if (existing) {
+    existing._setupCtx = { onReady: onReady, pendingName: pendingName };
+    var pBox = $('[data-wset="pendingBanner"]', existing.panel);
+    if (pBox) pBox.innerHTML = buildPendingHtml(pendingName);
+    activateWorkTab(existing.id);
+    return { id: existing.id, panel: existing.panel, reused: true };
+  }
+
   var msgHandler = null;
   var authBc = null;
   var oauthPollTimer = null;
@@ -5743,527 +5959,561 @@ function openWpsSetupModal(onReady) {
     }
   }
 
-  openModal(
-    modalHeader('配置金山在线文档 / WPS 套件') +
-    '<div class="modal-body">' +
-    '  <div data-wset="statusBox"><div class="hint">正在读取当前配置状态…</div></div>' +
-    '  <div class="oauth-tabs" style="margin-top:10px;flex-wrap:wrap">' +
-    '    <button type="button" class="is-active" data-wmode="personal">模式一：个人版官方 Skill（推荐 · 免费免配置）</button>' +
-    '    <button type="button" data-wmode="kdocs">模式二：WPS 365 开放平台（需商业高级版）</button>' +
-    '    <button type="button" data-wmode="weboffice">模式三：WebOffice 回调（文件存 NAS）</button>' +
-    '  </div>' +
-    '  <div data-wpanel="personal">' +
-    '    <div class="hint" style="margin:8px 0 10px;padding:8px 10px;border-radius:6px;background:var(--bg-soft,#f3f7ff);border:1px solid var(--border,#d8e4f8)">' +
-    '      基于金山官方免费开源 <b>kdocs-cli</b>（<code>kdocs-app/kdocs-skill</code>），<b>无需 AppID / AppKey、无需回调地址、无需公网 IP、无需商业高级版许可</b>。仅支持普通 <b>WPS 个人账号</b>（不支持企业/组织账号）。' +
-    '    </div>' +
-    '    <div class="field">' +
-    '      <label>方式 A：浏览器一键登录（推荐，首次点击将自动下载并校验官方 kdocs-cli 组件）</label>' +
-    '      <div class="field-row" style="gap:8px;flex-wrap:wrap">' +
-    '        <button type="button" class="btn primary" data-wact="personal-login" style="flex:0 0 auto">浏览器一键登录</button>' +
-    '        <button type="button" class="btn" data-wact="personal-install-cli" style="flex:0 0 auto">仅安装/更新官方组件</button>' +
-    '      </div>' +
-    '      <div data-wset="personalLoginBox" style="margin-top:6px"></div>' +
-    '    </div>' +
-    '    <div class="field" style="margin-top:10px">' +
-    '      <label>方式 B：手动粘贴官方个人 Skill Token（浏览器登录不可用时的备选）</label>' +
-    '      <div class="hint" style="margin:2px 0 6px">打开 <a href="https://www.kdocs.cn/latest" target="_blank" rel="noopener">www.kdocs.cn/latest</a> 登录普通个人 WPS 账号 → 点击右上角头像菜单 → <b>「金山文档Skill」</b> → 复制 Token 粘贴到下方：</div>' +
-    '      <div class="field-row">' +
-    '        <input data-wset="personalToken" type="password" placeholder="粘贴「金山文档Skill」Token（已加密保存，留空不修改）">' +
-    '        <button type="button" class="btn primary" data-wact="personal-save-token" style="flex:0 0 auto">验证并保存 Token</button>' +
-    '      </div>' +
-    '    </div>' +
-    '    <details class="oauth-guide" style="margin-top:10px">' +
-    '      <summary>展开高级选项（云盘目录 / wps_sid 增强下载 / 自定义 kdocs-cli 路径）</summary>' +
-    '      <div class="field" style="margin-top:8px">' +
-    '        <label>个人云盘专用目录名</label>' +
-    '        <input data-wset="personalFolder" type="text" placeholder="FeiniuMail 在线编辑">' +
-    '      </div>' +
-    '      <div class="field">' +
-    '        <label>可选：浏览器 wps_sid Cookie（用于下载 Excel / PPT 等非文字文件；Word / PDF 已内置免 Cookie 导出）</label>' +
-    '        <div class="field-row">' +
-    '          <input data-wset="personalSid" type="password" placeholder="可选：粘贴 kdocs.cn Cookie 中的 wps_sid 值">' +
-    '          <button type="button" class="btn small" data-wact="personal-save-sid" style="flex:0 0 auto">更新 wps_sid</button>' +
-    '          <button type="button" class="btn small ghost" data-wact="personal-clear-sid" style="flex:0 0 auto">清除</button>' +
-    '        </div>' +
-    '      </div>' +
-    '      <div class="field">' +
-    '        <label>官方 kdocs-cli 组件状态：<span data-wset="personalCliStatus">检测中…</span></label>' +
-    '        <input data-wset="personalCliPath" type="text" placeholder="留空自动管理（或填写本机已安装的 kdocs-cli 可执行文件绝对路径）">' +
-    '      </div>' +
-    '    </details>' +
-    '  </div>' +
-    '  <div data-wpanel="kdocs" style="display:none">' +
-    '    <div class="hint" style="margin:8px 0 10px;padding:8px 10px;border-radius:6px;background:#fff8eb;border:1px solid #f2d399;color:#8a5600">' +
-    '      ⚠️ <b>重要提示</b>：WPS 开放平台（open.wps.cn）的 <code>/v7/drives</code> 接口需要付费 <b>WPS 365 商业高级版</b> 租户授权。普通个人账号即使开通并发布了 <code>kso.drive.readwrite</code> 也会报错 <code>ErrPrivileges: interface_company_doc</code>。<br>' +
-    '      <button type="button" class="btn small" data-wact="switch-personal" style="margin-top:6px">切回「模式一：个人版官方 Skill」（免费可用）</button>' +
-    '    </div>' +
-    '    <details class="oauth-guide">' +
-    '      <summary>展开 WPS 365 开放平台配置步骤（open.wps.cn）</summary>' +
-    '      <ol>' +
-    '        <li>登录 <a href="https://open.wps.cn/" target="_blank" rel="noopener">WPS 开放平台 (open.wps.cn)</a> 创建应用，在应用「基础信息」中获取 <b>AppID</b>（如 <code>AK...</code>）与 <b>AppKey / AppSecret</b>。</li>' +
-    '        <li>在左侧 <b>「开发配置 → 安全设置 → 用户授权回调配置」</b>（注意不是「事件与回调」）中添加下方回调地址：<code>' + esc(location.origin + '/api/wps/oauth/callback') + '</code>，并保持「IP 白名单」与「接口签名」关闭。</li>' +
-    '        <li>在左侧 <b>「开发配置 → 权限管理」</b> 中开通<b>用户授权（user）</b>类型的 <code>kso.drive.readwrite</code> 与 <code>kso.file.readwrite</code>，确认所在租户已具备 WPS 365 商业高级版权限，并在 <b>「应用发布 → 版本管理」</b> 创建版本发布使权限生效。</li>' +
-    '      </ol>' +
-    '    </details>' +
-    '    <div class="field-row">' +
-    '      <div class="field"><label>APPID</label><input data-wset="kdocsAppId" type="text" placeholder="例如：AK2026xxxx"></div>' +
-    '      <div class="field"><label>APPKEY</label><input data-wset="kdocsAppKey" type="password" placeholder="请输入 AppKey / AppSecret"></div>' +
-    '    </div>' +
-    '    <div class="field-row">' +
-    '      <div class="field"><label>个人云盘专用目录名</label><input data-wset="kdocsFolder" type="text" placeholder="FeiniuMail 在线编辑"></div>' +
-    '      <div class="field"><label>OAuth 权限范围（Scopes）</label><input data-wset="kdocsScopes" type="text" placeholder="kso.drive.readwrite,kso.file.readwrite"></div>' +
-    '    </div>' +
-    '    <div class="field">' +
-    '      <label>OAuth 授权回调地址（redirect_uri，需与「安全设置 → 用户授权回调配置」一致）</label>' +
-    '      <div class="field-row">' +
-    '        <input data-wset="kdocsRedirectUri" type="text" placeholder="' + esc(location.origin + '/api/wps/oauth/callback') + '">' +
-    '        <button type="button" class="btn small" data-wact="fill-kdocs-redirect" style="flex:0 0 auto">填入当前地址</button>' +
-    '      </div>' +
-    '    </div>' +
-    '    <div class="field-row" style="margin-top:8px;flex-wrap:wrap;gap:8px">' +
-    '      <button type="button" class="btn primary" data-wact="kdocs-auto" style="flex:0 0 auto">使用当前地址自动回调授权</button>' +
-    '      <button type="button" class="btn" data-wact="kdocs-loopback" style="flex:0 0 auto">生成手动授权链接（127.0.0.1 粘贴绑定）</button>' +
-    '    </div>' +
-    '    <div data-wset="kdocsLinkBox" style="margin-top:8px"></div>' +
-    '    <div class="field" style="margin-top:8px">' +
-    '      <label>授权后若未自动跳转回本页，请粘贴完整回调链接（或授权码 code）</label>' +
-    '      <div class="field-row">' +
-    '        <input data-wset="kdocsCodeInput" type="text" placeholder="例如：http://127.0.0.1/?code=...&state=...">' +
-    '        <button type="button" class="btn primary" data-wact="kdocs-exchange" style="flex:0 0 auto">确认绑定</button>' +
-    '      </div>' +
-    '    </div>' +
-    '  </div>' +
-    '  <div data-wpanel="weboffice" style="display:none">' +
-    '    <details class="oauth-guide">' +
-    '      <summary>展开 WPS WebOffice 回调接入步骤（solution.wps.cn / open.wps.cn）</summary>' +
-    '      <ol>' +
-    '        <li>登录 <a href="https://solution.wps.cn/" target="_blank" rel="noopener">WPS WebOffice 开放平台</a> 创建「在线预览编辑」应用，获取 <b>AppID</b> 与 <b>AppSecret</b>。</li>' +
-    '        <li>在下方填写本 NAS 的<b>公网/内网穿透访问根地址</b>（如 <code>https://mail.example.com:7300</code>），将生成的回调网关地址填入 WPS 控制台。</li>' +
-    '        <li>在控制台「回调配置」在线调试时，文件 ID 请填 <code>fnmailprobe1</code>（本应用已内置合法探针文档），调试通过后开启预览、编辑（推荐三阶段保存）、用户信息与扩展回调开关即可。</li>' +
-    '      </ol>' +
-    '    </details>' +
-    '    <div class="field-row">' +
-    '      <div class="field"><label>WebOffice AppID</label><input data-wset="woAppId" type="text" placeholder="WPS 控制台应用 AppID"></div>' +
-    '      <div class="field"><label>WebOffice AppSecret</label><input data-wset="woAppSecret" type="password" placeholder="已加密保存，留空保持不变"></div>' +
-    '    </div>' +
-    '    <div class="field">' +
-    '      <label>公网回调基础地址（WPS 云端服务器可访问的本应用地址）</label>' +
-    '      <div class="field-row">' +
-    '        <input data-wset="woCallbackBase" type="text" placeholder="例如：https://nas.example.com:7300">' +
-    '        <button type="button" class="btn small" data-wact="fill-origin" style="flex:0 0 auto">填入当前地址</button>' +
-    '      </div>' +
-    '    </div>' +
-    '    <div class="field-row">' +
-    '      <div class="field"><label>WebOffice 文档服务域名（默认 https://o.wpsgo.com）</label><input data-wset="woDomain" type="text" placeholder="https://o.wpsgo.com"></div>' +
-    '      <div class="field"><label>WebOffice JSSDK 脚本 URL（可选）</label><input data-wset="woJssdkUrl" type="text" placeholder="留空则直接内嵌官方编辑页 URL"></div>' +
-    '    </div>' +
-    '    <div class="wps-probe-box">' +
-    '      <div><strong>WPS 控制台回调配置参数</strong>（保存配置后即时生效，使用 WPS-2 签名校验）</div>' +
-    '      <div class="wps-probe-row"><span>回调网关地址：</span><code data-wset="gatewayPreview">请先填写公网回调基础地址</code><button type="button" class="btn small" data-wact="copy-gateway">复制</button></div>' +
-    '      <div class="wps-probe-row"><span>在线调试文件 ID：</span><code data-wset="probeIdCode">fnmailprobe1</code><button type="button" class="btn small" data-wact="copy-probe">复制</button></div>' +
-    '    </div>' +
-    '  </div>' +
-    '  <div class="field-row" style="margin-top:12px">' +
-    '    <div class="field"><label>默认保存到 NAS 的子目录（位于 fnmail/mailbox/ 下）</label><input data-wset="saveSubfolder" type="text" placeholder="编辑保存"></div>' +
-    '    <div class="field"><label>HTTP 代理地址（可选，仅云盘/下载组件外网请求使用）</label><input data-wset="proxyUrl" type="text" placeholder="例如：http://192.168.1.2:7890"></div>' +
-    '  </div>' +
-    '</div>' +
-    '<div class="modal-foot">' +
-    '  <button type="button" class="btn danger" data-wact="disconnect" style="display:none">断开当前授权</button>' +
-    '  <div class="spacer"></div>' +
-    '  <button type="button" class="btn ghost" data-act="close-modal">关闭</button>' +
-    '  <button type="button" class="btn primary" data-wact="save-config">保存并启用当前模式</button>' +
-    '</div>',
-    {
-      wide: true,
-      onClose: stopWatchers,
-      onMount: function (wrapper) {
-        function wEl(name) { return $('[data-wset="' + name + '"]', wrapper); }
+  var opened = openWorkTab({
+    key: 'view:wps-setup',
+    viewName: 'wps-setup',
+    icon: '⚙️',
+    title: '金山文档配置教程',
+    cls: 'setup-guide-tab',
+    html:
+      '<div class="panel"><div class="setup-guide-wrap">' +
+      '  <div class="panel-head">' +
+      '    <h2>金山在线文档 / WPS 配置教程</h2>' +
+      '    <span class="hint" style="margin:0">配置完成后打开附件将默认直接内嵌显示</span>' +
+      '    <div class="spacer"></div>' +
+      '    <button type="button" class="btn ghost small" data-tab-close-self="1">关闭教程页</button>' +
+      '  </div>' +
+      '  <div data-wset="pendingBanner">' + buildPendingHtml(pendingName) + '</div>' +
+      '  <div class="card" style="margin-bottom:14px"><div data-wset="statusBox"><div class="hint">正在读取当前配置状态…</div></div></div>' +
+      '  <div class="oauth-tabs" style="margin-top:4px;flex-wrap:wrap">' +
+      '    <button type="button" class="is-active" data-wmode="personal">模式一：个人版官方 Skill（推荐 · 免费免配置）</button>' +
+      '    <button type="button" data-wmode="kdocs">模式二：WPS 365 开放平台（需商业高级版）</button>' +
+      '    <button type="button" data-wmode="weboffice">模式三：WebOffice 回调（文件存 NAS）</button>' +
+      '  </div>' +
+      '  <div data-wpanel="personal">' +
+      '    <div class="setup-step-box">' +
+      '      <h4>模式一使用教程（推荐 · 普通 WPS 个人账号免费免配置）</h4>' +
+      '      <ol>' +
+      '        <li>基于金山官方免费开源 <b>kdocs-cli</b>（<code>kdocs-app/kdocs-skill</code>），<b>无需 AppID / AppKey、无需回调地址、无需公网 IP、无需商业高级版许可</b>（注意仅支持普通 <b>WPS 个人账号</b>，不支持企业/组织账号）。</li>' +
+      '        <li><b>方式 A（推荐）</b>：直接点击下方「浏览器一键登录」，首次点击将自动下载并校验官方组件，在新窗口确认登录后本页自动绑定并打开附件。</li>' +
+      '        <li><b>方式 B（备选）</b>：打开 <a href="https://www.kdocs.cn/latest" target="_blank" rel="noopener">www.kdocs.cn/latest</a> → 登录个人 WPS 账号 → 点击右上角头像菜单 → <b>「金山文档Skill」</b> → 复制 Token 粘贴到下方并验证保存。</li>' +
+      '      </ol>' +
+      '    </div>' +
+      '    <div class="card">' +
+      '      <div class="field">' +
+      '        <label>方式 A：浏览器一键登录（推荐，首次点击将自动下载并校验官方 kdocs-cli 组件）</label>' +
+      '        <div class="field-row" style="gap:8px;flex-wrap:wrap">' +
+      '          <button type="button" class="btn primary" data-wact="personal-login" style="flex:0 0 auto">浏览器一键登录</button>' +
+      '          <button type="button" class="btn" data-wact="personal-install-cli" style="flex:0 0 auto">仅安装/更新官方组件</button>' +
+      '        </div>' +
+      '        <div data-wset="personalLoginBox" style="margin-top:6px"></div>' +
+      '      </div>' +
+      '      <div class="field" style="margin-top:12px">' +
+      '        <label>方式 B：手动粘贴官方个人 Skill Token</label>' +
+      '        <div class="field-row">' +
+      '          <input data-wset="personalToken" type="password" placeholder="粘贴「金山文档Skill」Token（已加密保存，留空不修改）">' +
+      '          <button type="button" class="btn primary" data-wact="personal-save-token" style="flex:0 0 auto">验证并保存 Token</button>' +
+      '        </div>' +
+      '      </div>' +
+      '      <details class="oauth-guide" style="margin-top:12px">' +
+      '        <summary>展开高级选项（云盘目录 / wps_sid 增强下载 / 自定义 kdocs-cli 路径）</summary>' +
+      '        <div class="field" style="margin-top:8px">' +
+      '          <label>个人云盘专用目录名</label>' +
+      '          <input data-wset="personalFolder" type="text" placeholder="FeiniuMail 在线编辑">' +
+      '        </div>' +
+      '        <div class="field">' +
+      '          <label>可选：浏览器 wps_sid Cookie（用于下载 Excel / PPT 等非文字文件；Word / PDF 已内置免 Cookie 导出）</label>' +
+      '          <div class="field-row">' +
+      '            <input data-wset="personalSid" type="password" placeholder="可选：粘贴 kdocs.cn Cookie 中的 wps_sid 值">' +
+      '            <button type="button" class="btn small" data-wact="personal-save-sid" style="flex:0 0 auto">更新 wps_sid</button>' +
+      '            <button type="button" class="btn small ghost" data-wact="personal-clear-sid" style="flex:0 0 auto">清除</button>' +
+      '          </div>' +
+      '        </div>' +
+      '        <div class="field">' +
+      '          <label>官方 kdocs-cli 组件状态：<span data-wset="personalCliStatus">检测中…</span></label>' +
+      '          <input data-wset="personalCliPath" type="text" placeholder="留空自动管理（或填写本机已安装的 kdocs-cli 可执行文件绝对路径）">' +
+      '        </div>' +
+      '      </details>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div data-wpanel="kdocs" style="display:none">' +
+      '    <div class="hint" style="margin:8px 0 10px;padding:8px 10px;border-radius:6px;background:#fff8eb;border:1px solid #f2d399;color:#8a5600">' +
+      '      ⚠️ <b>重要提示</b>：WPS 开放平台（open.wps.cn）的 <code>/v7/drives</code> 接口需要付费 <b>WPS 365 商业高级版</b> 租户授权。普通个人账号即使开通并发布了 <code>kso.drive.readwrite</code> 也会报错 <code>ErrPrivileges: interface_company_doc</code>。<br>' +
+      '      <button type="button" class="btn small" data-wact="switch-personal" style="margin-top:6px">切回「模式一：个人版官方 Skill」（免费可用）</button>' +
+      '    </div>' +
+      '    <div class="setup-step-box">' +
+      '      <h4>WPS 365 开放平台配置步骤（open.wps.cn）</h4>' +
+      '      <ol>' +
+      '        <li>登录 <a href="https://open.wps.cn/" target="_blank" rel="noopener">WPS 开放平台 (open.wps.cn)</a> 创建应用，在应用「基础信息」中获取 <b>AppID</b>（如 <code>AK...</code>）与 <b>AppKey / AppSecret</b>。</li>' +
+      '        <li>在左侧 <b>「开发配置 → 安全设置 → 用户授权回调配置」</b>（注意不是「事件与回调」）中添加下方回调地址：<code>' + esc(location.origin + '/api/wps/oauth/callback') + '</code>，并保持「IP 白名单」与「接口签名」关闭。</li>' +
+      '        <li>在左侧 <b>「开发配置 → 权限管理」</b> 中开通<b>用户授权（user）</b>类型的 <code>kso.drive.readwrite</code> 与 <code>kso.file.readwrite</code>，确认所在租户已具备 WPS 365 商业高级版权限，并在 <b>「应用发布 → 版本管理」</b> 创建版本发布使权限生效。</li>' +
+      '      </ol>' +
+      '    </div>' +
+      '    <div class="card">' +
+      '      <div class="field-row">' +
+      '        <div class="field"><label>APPID</label><input data-wset="kdocsAppId" type="text" placeholder="例如：AK2026xxxx"></div>' +
+      '        <div class="field"><label>APPKEY</label><input data-wset="kdocsAppKey" type="password" placeholder="请输入 AppKey / AppSecret"></div>' +
+      '      </div>' +
+      '      <div class="field-row">' +
+      '        <div class="field"><label>个人云盘专用目录名</label><input data-wset="kdocsFolder" type="text" placeholder="FeiniuMail 在线编辑"></div>' +
+      '        <div class="field"><label>OAuth 权限范围（Scopes）</label><input data-wset="kdocsScopes" type="text" placeholder="kso.drive.readwrite,kso.file.readwrite"></div>' +
+      '      </div>' +
+      '      <div class="field">' +
+      '        <label>OAuth 授权回调地址（redirect_uri，需与「安全设置 → 用户授权回调配置」一致）</label>' +
+      '        <div class="field-row">' +
+      '          <input data-wset="kdocsRedirectUri" type="text" placeholder="' + esc(location.origin + '/api/wps/oauth/callback') + '">' +
+      '          <button type="button" class="btn small" data-wact="fill-kdocs-redirect" style="flex:0 0 auto">填入当前地址</button>' +
+      '        </div>' +
+      '      </div>' +
+      '      <div class="field-row" style="margin-top:8px;flex-wrap:wrap;gap:8px">' +
+      '        <button type="button" class="btn primary" data-wact="kdocs-auto" style="flex:0 0 auto">使用当前地址自动回调授权</button>' +
+      '        <button type="button" class="btn" data-wact="kdocs-loopback" style="flex:0 0 auto">生成手动授权链接（127.0.0.1 粘贴绑定）</button>' +
+      '      </div>' +
+      '      <div data-wset="kdocsLinkBox" style="margin-top:8px"></div>' +
+      '      <div class="field" style="margin-top:8px">' +
+      '        <label>授权后若未自动跳转回本页，请粘贴完整回调链接（或授权码 code）</label>' +
+      '        <div class="field-row">' +
+      '          <input data-wset="kdocsCodeInput" type="text" placeholder="例如：http://127.0.0.1/?code=...&state=...">' +
+      '          <button type="button" class="btn primary" data-wact="kdocs-exchange" style="flex:0 0 auto">确认绑定</button>' +
+      '        </div>' +
+      '      </div>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div data-wpanel="weboffice" style="display:none">' +
+      '    <div class="setup-step-box">' +
+      '      <h4>WPS WebOffice 回调接入步骤（solution.wps.cn / open.wps.cn）</h4>' +
+      '      <ol>' +
+      '        <li>登录 <a href="https://solution.wps.cn/" target="_blank" rel="noopener">WPS WebOffice 开放平台</a> 创建「在线预览编辑」应用，获取 <b>AppID</b> 与 <b>AppSecret</b>。</li>' +
+      '        <li>在下方填写本 NAS 的<b>公网/内网穿透访问根地址</b>（如 <code>https://mail.example.com:7300</code>），将生成的回调网关地址填入 WPS 控制台。</li>' +
+      '        <li>在控制台「回调配置」在线调试时，文件 ID 请填 <code>fnmailprobe1</code>（本应用已内置合法探针文档），调试通过后开启预览、编辑（推荐三阶段保存）、用户信息与扩展回调开关即可。</li>' +
+      '      </ol>' +
+      '    </div>' +
+      '    <div class="card">' +
+      '      <div class="field-row">' +
+      '        <div class="field"><label>WebOffice AppID</label><input data-wset="woAppId" type="text" placeholder="WPS 控制台应用 AppID"></div>' +
+      '        <div class="field"><label>WebOffice AppSecret</label><input data-wset="woAppSecret" type="password" placeholder="已加密保存，留空保持不变"></div>' +
+      '      </div>' +
+      '      <div class="field">' +
+      '        <label>公网回调基础地址（WPS 云端服务器可访问的本应用地址）</label>' +
+      '        <div class="field-row">' +
+      '          <input data-wset="woCallbackBase" type="text" placeholder="例如：https://nas.example.com:7300">' +
+      '          <button type="button" class="btn small" data-wact="fill-origin" style="flex:0 0 auto">填入当前地址</button>' +
+      '        </div>' +
+      '      </div>' +
+      '      <div class="field-row">' +
+      '        <div class="field"><label>WebOffice 文档服务域名（默认 https://o.wpsgo.com）</label><input data-wset="woDomain" type="text" placeholder="https://o.wpsgo.com"></div>' +
+      '        <div class="field"><label>WebOffice JSSDK 脚本 URL（可选）</label><input data-wset="woJssdkUrl" type="text" placeholder="留空则直接内嵌官方编辑页 URL"></div>' +
+      '      </div>' +
+      '      <div class="wps-probe-box">' +
+      '        <div><strong>WPS 控制台回调配置参数</strong>（保存配置后即时生效，使用 WPS-2 签名校验）</div>' +
+      '        <div class="wps-probe-row"><span>回调网关地址：</span><code data-wset="gatewayPreview">请先填写公网回调基础地址</code><button type="button" class="btn small" data-wact="copy-gateway">复制</button></div>' +
+      '        <div class="wps-probe-row"><span>在线调试文件 ID：</span><code data-wset="probeIdCode">fnmailprobe1</code><button type="button" class="btn small" data-wact="copy-probe">复制</button></div>' +
+      '      </div>' +
+      '    </div>' +
+      '  </div>' +
+      '  <div class="card" style="margin-top:14px">' +
+      '    <div class="field-row">' +
+      '      <div class="field"><label>默认保存到 NAS 的子目录（位于 fnmail/mailbox/ 下）</label><input data-wset="saveSubfolder" type="text" placeholder="编辑保存"></div>' +
+      '      <div class="field"><label>HTTP 代理地址（可选，仅云盘/下载组件外网请求使用）</label><input data-wset="proxyUrl" type="text" placeholder="例如：http://192.168.1.2:7890"></div>' +
+      '    </div>' +
+      '    <div class="setup-guide-foot">' +
+      '      <button type="button" class="btn danger" data-wact="disconnect" style="display:none">断开当前授权</button>' +
+      '      <div class="spacer"></div>' +
+      '      <button type="button" class="btn ghost" data-tab-close-self="1">返回</button>' +
+      '      <button type="button" class="btn primary" data-wact="save-config">保存并启用当前模式</button>' +
+      '    </div>' +
+      '  </div>' +
+      '</div></div>',
+    onClose: stopWatchers,
+    onMount: function (wrapper, tabId) {
+      var tabEntry = getWorkTab(tabId);
+      if (tabEntry) tabEntry._setupCtx = { onReady: onReady, pendingName: pendingName };
 
-        function updateGatewayPreview() {
-          var base = ((wEl('woCallbackBase') && wEl('woCallbackBase').value) || '').trim().replace(/\/+$/, '');
-          base = base.replace(/\/api\/wps\/weboffice(\/v3\/3rd)?$/i, '').replace(/\/v3\/3rd$/i, '');
-          var gw = base ? (base + '/api/wps/weboffice') : '';
-          var node = wEl('gatewayPreview');
-          if (node) node.textContent = gw || '请先填写公网回调基础地址';
-          return gw;
-        }
+      function wEl(name) { return $('[data-wset="' + name + '"]', wrapper); }
 
-        function updateDisconnectButton(w) {
-          var disBtn = $('[data-wact="disconnect"]', wrapper);
-          if (!disBtn) return;
-          var show = false;
-          if (activeMode === 'personal') show = !!(w && w.personal_authorized);
-          else if (activeMode === 'kdocs') show = !!(w && w.kdocs_authorized);
-          disBtn.style.display = show ? '' : 'none';
-        }
+      function updateGatewayPreview() {
+        var base = ((wEl('woCallbackBase') && wEl('woCallbackBase').value) || '').trim().replace(/\/+$/, '');
+        base = base.replace(/\/api\/wps\/weboffice(\/v3\/3rd)?$/i, '').replace(/\/v3\/3rd$/i, '');
+        var gw = base ? (base + '/api/wps/weboffice') : '';
+        var node = wEl('gatewayPreview');
+        if (node) node.textContent = gw || '请先填写公网回调基础地址';
+        return gw;
+      }
 
-        function switchMode(mode) {
-          activeMode = (mode === 'weboffice' || mode === 'kdocs') ? mode : 'personal';
-          $$('[data-wmode]', wrapper).forEach(function (b) {
-            b.classList.toggle('is-active', b.dataset.wmode === activeMode);
-          });
-          $$('[data-wpanel]', wrapper).forEach(function (p) {
-            p.style.display = p.dataset.wpanel === activeMode ? '' : 'none';
-          });
-          updateDisconnectButton((state.boot && state.boot.wps) || {});
-        }
+      function updateDisconnectButton(w) {
+        var disBtn = $('[data-wact="disconnect"]', wrapper);
+        if (!disBtn) return;
+        var show = false;
+        if (activeMode === 'personal') show = !!(w && w.personal_authorized);
+        else if (activeMode === 'kdocs') show = !!(w && w.kdocs_authorized);
+        disBtn.style.display = show ? '' : 'none';
+      }
 
-        function applyStatus(w, keepMode) {
-          updateWpsStatusState(w);
-          var box = wEl('statusBox');
-          if (box) box.innerHTML = wpsStatusHtml(w);
-          if (!keepMode && w.mode) switchMode(w.mode);
-          if (wEl('personalFolder') && !wEl('personalFolder').value) wEl('personalFolder').value = w.kdocs_folder_name || 'FeiniuMail 在线编辑';
-          if (wEl('personalSid')) wEl('personalSid').placeholder = w.personal_has_sid ? '已加密保存，留空保持不变' : '可选：粘贴 kdocs.cn Cookie 中的 wps_sid 值';
-          if (wEl('personalCliStatus')) {
-            wEl('personalCliStatus').textContent = w.personal_cli_installed
-              ? ('已安装（' + (w.personal_cli_resolved || 'kdocs-cli') + '，目标版本 v' + (w.personal_cli_version || '2.10.3') + '）')
-              : ('未安装（点击上方按钮自动下载官方 v' + (w.personal_cli_version || '2.10.3') + '）');
-          }
-          if (wEl('personalCliPath') && !wEl('personalCliPath').value && w.personal_cli_path) {
-            wEl('personalCliPath').value = w.personal_cli_path;
-          }
-          if (wEl('kdocsAppId') && !wEl('kdocsAppId').value && w.kdocs_app_id) wEl('kdocsAppId').value = w.kdocs_app_id;
-          if (wEl('kdocsAppKey')) wEl('kdocsAppKey').placeholder = w.has_kdocs_app_key ? '已加密保存，留空保持不变' : '请输入 AppKey / AppSecret';
-          if (wEl('kdocsFolder') && !wEl('kdocsFolder').value) wEl('kdocsFolder').value = w.kdocs_folder_name || 'FeiniuMail 在线编辑';
-          if (wEl('kdocsScopes')) {
-            var curScopes = wEl('kdocsScopes').value || '';
-            var nextScopes = w.kdocs_scopes || 'kso.drive.readwrite,kso.file.readwrite';
-            if (!curScopes || (w.kdocs_api_version !== 'v1' && curScopes.indexOf('access_personal_files') >= 0)) {
-              wEl('kdocsScopes').value = nextScopes;
-            }
-          }
-          if (wEl('kdocsRedirectUri') && !wEl('kdocsRedirectUri').value) {
-            wEl('kdocsRedirectUri').value = w.kdocs_redirect_uri || (location.origin + '/api/wps/oauth/callback');
-          }
-          if (wEl('woAppId') && !wEl('woAppId').value && w.weboffice_app_id) wEl('woAppId').value = w.weboffice_app_id;
-          if (wEl('woAppSecret')) wEl('woAppSecret').placeholder = w.has_weboffice_app_secret ? '已加密保存，留空保持不变' : '请输入 AppSecret';
-          if (wEl('woCallbackBase') && !wEl('woCallbackBase').value && w.weboffice_callback_base) wEl('woCallbackBase').value = w.weboffice_callback_base;
-          if (wEl('woDomain') && !wEl('woDomain').value) wEl('woDomain').value = w.weboffice_domain || 'https://o.wpsgo.com';
-          if (wEl('woJssdkUrl') && !wEl('woJssdkUrl').value && w.weboffice_jssdk_url) wEl('woJssdkUrl').value = w.weboffice_jssdk_url;
-          if (wEl('saveSubfolder') && !wEl('saveSubfolder').value) wEl('saveSubfolder').value = w.default_save_subfolder || '编辑保存';
-          if (wEl('proxyUrl') && !wEl('proxyUrl').value && w.proxy_url) wEl('proxyUrl').value = w.proxy_url;
-          if (wEl('probeIdCode')) wEl('probeIdCode').textContent = w.probe_file_id || 'fnmailprobe1';
-          updateGatewayPreview();
-          updateDisconnectButton(w);
-        }
-
-        function saveCurrentConfig() {
-          var folderVal = activeMode === 'personal'
-            ? ((wEl('personalFolder') && wEl('personalFolder').value.trim()) || (wEl('kdocsFolder') && wEl('kdocsFolder').value.trim()) || 'FeiniuMail 在线编辑')
-            : ((wEl('kdocsFolder') && wEl('kdocsFolder').value.trim()) || (wEl('personalFolder') && wEl('personalFolder').value.trim()) || 'FeiniuMail 在线编辑');
-          var body = {
-            mode: activeMode,
-            personal_cli_path: (wEl('personalCliPath') && wEl('personalCliPath').value.trim()) || '',
-            kdocs_app_id: (wEl('kdocsAppId') && wEl('kdocsAppId').value.trim()) || '',
-            kdocs_folder_name: folderVal,
-            kdocs_scopes: (wEl('kdocsScopes') && wEl('kdocsScopes').value.trim()) || '',
-            kdocs_redirect_uri: (wEl('kdocsRedirectUri') && wEl('kdocsRedirectUri').value.trim()) || '',
-            weboffice_app_id: (wEl('woAppId') && wEl('woAppId').value.trim()) || '',
-            weboffice_callback_base: (wEl('woCallbackBase') && wEl('woCallbackBase').value.trim()) || '',
-            weboffice_domain: (wEl('woDomain') && wEl('woDomain').value.trim()) || 'https://o.wpsgo.com',
-            weboffice_jssdk_url: (wEl('woJssdkUrl') && wEl('woJssdkUrl').value.trim()) || '',
-            default_save_subfolder: (wEl('saveSubfolder') && wEl('saveSubfolder').value.trim()) || '编辑保存',
-            proxy_url: (wEl('proxyUrl') && wEl('proxyUrl').value.trim()) || ''
-          };
-          var kKey = wEl('kdocsAppKey') ? wEl('kdocsAppKey').value.trim() : '';
-          var woSec = wEl('woAppSecret') ? wEl('woAppSecret').value.trim() : '';
-          var pSid = wEl('personalSid') ? wEl('personalSid').value.trim() : '';
-          if (kKey) body.kdocs_app_key = kKey;
-          if (woSec) body.weboffice_app_secret = woSec;
-          if (pSid) body.personal_wps_sid = pSid;
-          return api('/api/wps/config', { method: 'POST', body: body }).then(function (data) {
-            if (wEl('kdocsAppKey')) wEl('kdocsAppKey').value = '';
-            if (wEl('woAppSecret')) wEl('woAppSecret').value = '';
-            if (wEl('personalSid')) wEl('personalSid').value = '';
-            applyStatus(data.wps || {}, true);
-            return data.wps || {};
-          });
-        }
-
-        function finishReady(w, msg) {
-          stopWatchers();
-          applyStatus(w);
-          toast(msg || '金山在线文档已就绪', 'ok');
-          closeModal();
-          if (typeof onReady === 'function') onReady(w);
-        }
-
-        function handleAuthNotify(data) {
-          if (!data || data.type !== 'fnmail-wps-auth') return;
-          if (data.ok) {
-            api('/api/wps/status').then(function (res) {
-              finishReady(res.wps || {}, '金山文档授权成功' + ((res.wps && res.wps.user_name) ? '：' + res.wps.user_name : ''));
-            }).catch(function () {});
-          } else {
-            if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
-            toast(data.message || '金山文档授权失败', 'err');
-          }
-        }
-
-        function startOAuthStatusPoll() {
-          if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
-          var startedAt = Date.now();
-          oauthPollTimer = setInterval(function () {
-            if (Date.now() - startedAt > 180000) {
-              clearInterval(oauthPollTimer);
-              oauthPollTimer = null;
-              return;
-            }
-            api('/api/wps/status').then(function (res) {
-              if (res && res.wps && res.wps.kdocs_authorized) {
-                finishReady(res.wps, '金山文档授权成功' + (res.wps.user_name ? '：' + res.wps.user_name : ''));
-              }
-            }).catch(function () {});
-          }, 2500);
-        }
-
-        function startPersonalLoginPoll() {
-          if (personalPollTimer) { clearInterval(personalPollTimer); personalPollTimer = null; }
-          var startedAt = Date.now();
-          personalPollTimer = setInterval(function () {
-            if (Date.now() - startedAt > 310000) {
-              clearInterval(personalPollTimer);
-              personalPollTimer = null;
-              return;
-            }
-            api('/api/wps/personal/login/poll', { method: 'POST', body: {} }).then(function (res) {
-              if (res.status === 'authorized') {
-                clearInterval(personalPollTimer);
-                personalPollTimer = null;
-                finishReady(res.wps || {}, '金山文档个人版登录成功' + ((res.wps && res.wps.personal_user_name) ? '：' + res.wps.personal_user_name : ''));
-              } else if (res.status === 'error') {
-                clearInterval(personalPollTimer);
-                personalPollTimer = null;
-                var box = wEl('personalLoginBox');
-                if (box) box.innerHTML = '<div class="hint" style="color:#c0392b;margin:0">' + esc(res.error || '登录未完成') + '</div>';
-                toast(res.error || '金山文档个人版登录未完成', 'err');
-              } else if (res.auth_url) {
-                var pBox = wEl('personalLoginBox');
-                if (pBox && pBox.innerHTML.indexOf(res.auth_url) < 0) {
-                  pBox.innerHTML = '<div class="hint" style="margin:0">已生成登录链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开金山文档个人账号登录页</a>（完成后本页自动绑定）</div>';
-                }
-              }
-            }).catch(function () {});
-          }, 2500);
-        }
-
-        var cbInput = wEl('woCallbackBase');
-        if (cbInput) cbInput.addEventListener('input', updateGatewayPreview);
-
-        api('/api/wps/status').then(function (data) { applyStatus(data.wps || {}); }).catch(function (err) {
-          toast(err.message, 'err');
+      function switchMode(mode) {
+        activeMode = (mode === 'weboffice' || mode === 'kdocs') ? mode : 'personal';
+        $$('[data-wmode]', wrapper).forEach(function (b) {
+          b.classList.toggle('is-active', b.dataset.wmode === activeMode);
         });
+        $$('[data-wpanel]', wrapper).forEach(function (p) {
+          p.style.display = p.dataset.wpanel === activeMode ? '' : 'none';
+        });
+        updateDisconnectButton((state.boot && state.boot.wps) || {});
+      }
 
-        if (typeof window !== 'undefined' && window.addEventListener) {
-          msgHandler = function (event) {
-            if (event.origin !== location.origin) return;
-            handleAuthNotify(event.data);
-          };
-          window.addEventListener('message', msgHandler);
+      function applyStatus(w, keepMode) {
+        updateWpsStatusState(w);
+        var box = wEl('statusBox');
+        if (box) box.innerHTML = wpsStatusHtml(w);
+        if (!keepMode && w.mode) switchMode(w.mode);
+        if (wEl('personalFolder') && !wEl('personalFolder').value) wEl('personalFolder').value = w.kdocs_folder_name || 'FeiniuMail 在线编辑';
+        if (wEl('personalSid')) wEl('personalSid').placeholder = w.personal_has_sid ? '已加密保存，留空保持不变' : '可选：粘贴 kdocs.cn Cookie 中的 wps_sid 值';
+        if (wEl('personalCliStatus')) {
+          wEl('personalCliStatus').textContent = w.personal_cli_installed
+            ? ('已安装（' + (w.personal_cli_resolved || 'kdocs-cli') + '，目标版本 v' + (w.personal_cli_version || '2.10.3') + '）')
+            : ('未安装（点击上方按钮自动下载官方 v' + (w.personal_cli_version || '2.10.3') + '）');
         }
-        if (typeof BroadcastChannel === 'function') {
-          try {
-            authBc = new BroadcastChannel('fnmail-wps-auth');
-            authBc.onmessage = function (ev) { handleAuthNotify(ev && ev.data); };
-          } catch (e) { authBc = null; }
+        if (wEl('personalCliPath') && !wEl('personalCliPath').value && w.personal_cli_path) {
+          wEl('personalCliPath').value = w.personal_cli_path;
         }
+        if (wEl('kdocsAppId') && !wEl('kdocsAppId').value && w.kdocs_app_id) wEl('kdocsAppId').value = w.kdocs_app_id;
+        if (wEl('kdocsAppKey')) wEl('kdocsAppKey').placeholder = w.has_kdocs_app_key ? '已加密保存，留空保持不变' : '请输入 AppKey / AppSecret';
+        if (wEl('kdocsFolder') && !wEl('kdocsFolder').value) wEl('kdocsFolder').value = w.kdocs_folder_name || 'FeiniuMail 在线编辑';
+        if (wEl('kdocsScopes')) {
+          var curScopes = wEl('kdocsScopes').value || '';
+          var nextScopes = w.kdocs_scopes || 'kso.drive.readwrite,kso.file.readwrite';
+          if (!curScopes || (w.kdocs_api_version !== 'v1' && curScopes.indexOf('access_personal_files') >= 0)) {
+            wEl('kdocsScopes').value = nextScopes;
+          }
+        }
+        if (wEl('kdocsRedirectUri') && !wEl('kdocsRedirectUri').value) {
+          wEl('kdocsRedirectUri').value = w.kdocs_redirect_uri || (location.origin + '/api/wps/oauth/callback');
+        }
+        if (wEl('woAppId') && !wEl('woAppId').value && w.weboffice_app_id) wEl('woAppId').value = w.weboffice_app_id;
+        if (wEl('woAppSecret')) wEl('woAppSecret').placeholder = w.has_weboffice_app_secret ? '已加密保存，留空保持不变' : '请输入 AppSecret';
+        if (wEl('woCallbackBase') && !wEl('woCallbackBase').value && w.weboffice_callback_base) wEl('woCallbackBase').value = w.weboffice_callback_base;
+        if (wEl('woDomain') && !wEl('woDomain').value) wEl('woDomain').value = w.weboffice_domain || 'https://o.wpsgo.com';
+        if (wEl('woJssdkUrl') && !wEl('woJssdkUrl').value && w.weboffice_jssdk_url) wEl('woJssdkUrl').value = w.weboffice_jssdk_url;
+        if (wEl('saveSubfolder') && !wEl('saveSubfolder').value) wEl('saveSubfolder').value = w.default_save_subfolder || '编辑保存';
+        if (wEl('proxyUrl') && !wEl('proxyUrl').value && w.proxy_url) wEl('proxyUrl').value = w.proxy_url;
+        if (wEl('probeIdCode')) wEl('probeIdCode').textContent = w.probe_file_id || 'fnmailprobe1';
+        updateGatewayPreview();
+        updateDisconnectButton(w);
+      }
 
-        wrapper.addEventListener('click', function (event) {
-          var mBtn = event.target.closest('[data-wmode]');
-          if (mBtn) { switchMode(mBtn.dataset.wmode); return; }
-
-          var actBtn = event.target.closest('[data-wact]');
-          if (!actBtn) return;
-          var act = actBtn.dataset.wact;
-
-          if (act === 'switch-personal') {
-            switchMode('personal');
-            return;
-          }
-          if (act === 'personal-install-cli') {
-            var origTxt = actBtn.textContent;
-            actBtn.disabled = true;
-            actBtn.textContent = '正在下载并校验…';
-            saveCurrentConfig().then(function () {
-              return api('/api/wps/personal/cli/install', { method: 'POST', body: { force: false } });
-            }).then(function (res) {
-              actBtn.disabled = false;
-              actBtn.textContent = origTxt;
-              applyStatus(res.wps || {}, true);
-              toast('官方 kdocs-cli 组件已就绪', 'ok');
-            }).catch(function (err) {
-              actBtn.disabled = false;
-              actBtn.textContent = origTxt;
-              toast(err.message, 'err');
-            });
-            return;
-          }
-          if (act === 'personal-login') {
-            var loginOrig = actBtn.textContent;
-            actBtn.disabled = true;
-            actBtn.textContent = '正在准备登录…';
-            var lBox = wEl('personalLoginBox');
-            if (lBox) lBox.innerHTML = '<div class="hint" style="margin:0">正在准备官方组件并发起个人账号登录…</div>';
-            saveCurrentConfig().then(function () {
-              return api('/api/wps/personal/login/start', { method: 'POST', body: {} });
-            }).then(function (res) {
-              actBtn.disabled = false;
-              actBtn.textContent = loginOrig;
-              if (res.status === 'authorized') {
-                finishReady(res.wps || {}, '金山文档个人版登录成功');
-                return;
-              }
-              if (lBox) {
-                lBox.innerHTML = '<div class="hint" style="margin:0">' +
-                  (res.auth_url
-                    ? '已生成登录链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开金山文档个人账号授权页</a>。'
-                    : '正在等待官方授权链接生成…') +
-                  '请使用普通 <b>WPS 个人账号</b>确认授权，完成后本窗口会自动绑定。</div>';
-              }
-              startPersonalLoginPoll();
-              if (res.auth_url) {
-                try { window.open(res.auth_url, '_blank', 'noopener'); } catch (e) { /* 忽略弹窗拦截 */ }
-              }
-            }).catch(function (err) {
-              actBtn.disabled = false;
-              actBtn.textContent = loginOrig;
-              if (lBox) lBox.innerHTML = '<div class="hint" style="color:#c0392b;margin:0">' + esc(err.message) + '</div>';
-              toast(err.message, 'err');
-            });
-            return;
-          }
-          if (act === 'personal-save-token') {
-            var tokVal = (wEl('personalToken') && wEl('personalToken').value.trim()) || '';
-            if (!tokVal) { toast('请先粘贴「金山文档Skill」Token', 'err'); return; }
-            var sidVal = (wEl('personalSid') && wEl('personalSid').value.trim()) || '';
-            var folderVal = (wEl('personalFolder') && wEl('personalFolder').value.trim()) || '';
-            var tokOrig = actBtn.textContent;
-            actBtn.disabled = true;
-            actBtn.textContent = '正在验证…';
-            saveCurrentConfig().then(function () {
-              return api('/api/wps/personal/token', {
-                method: 'POST',
-                body: { token: tokVal, wps_sid: sidVal, kdocs_folder_name: folderVal }
-              });
-            }).then(function (data) {
-              actBtn.disabled = false;
-              actBtn.textContent = tokOrig;
-              if (wEl('personalToken')) wEl('personalToken').value = '';
-              if (wEl('personalSid')) wEl('personalSid').value = '';
-              finishReady(data.wps || {}, '金山文档个人版 Token 验证并绑定成功');
-            }).catch(function (err) {
-              actBtn.disabled = false;
-              actBtn.textContent = tokOrig;
-              toast(err.message, 'err');
-            });
-            return;
-          }
-          if (act === 'personal-save-sid') {
-            var updSid = (wEl('personalSid') && wEl('personalSid').value.trim()) || '';
-            if (!updSid) { toast('请先输入 wps_sid 值', 'err'); return; }
-            api('/api/wps/personal/token', { method: 'POST', body: { wps_sid: updSid } }).then(function (data) {
-              if (wEl('personalSid')) wEl('personalSid').value = '';
-              applyStatus(data.wps || {}, true);
-              toast('已加密保存 wps_sid', 'ok');
-            }).catch(function (err) { toast(err.message, 'err'); });
-            return;
-          }
-          if (act === 'personal-clear-sid') {
-            api('/api/wps/personal/token', { method: 'POST', body: { clear_wps_sid: true } }).then(function (data) {
-              applyStatus(data.wps || {}, true);
-              toast('已清除 wps_sid', 'ok');
-            }).catch(function (err) { toast(err.message, 'err'); });
-            return;
-          }
-          if (act === 'fill-kdocs-redirect') {
-            if (wEl('kdocsRedirectUri')) wEl('kdocsRedirectUri').value = location.origin + '/api/wps/oauth/callback';
-            return;
-          }
-          if (act === 'fill-origin') {
-            if (wEl('woCallbackBase')) wEl('woCallbackBase').value = location.origin;
-            updateGatewayPreview();
-            return;
-          }
-          if (act === 'copy-gateway') {
-            var gw = updateGatewayPreview();
-            if (!gw) { toast('请先填写公网回调基础地址', 'err'); return; }
-            copyText(gw).then(function () { toast('已复制回调网关地址', 'ok'); }).catch(function () { toast('复制失败，请手动复制', 'err'); });
-            return;
-          }
-          if (act === 'copy-probe') {
-            var pid = (wEl('probeIdCode') && wEl('probeIdCode').textContent) || 'fnmailprobe1';
-            copyText(pid).then(function () { toast('已复制调试文件 ID：' + pid, 'ok'); }).catch(function () { toast('复制失败，请手动复制', 'err'); });
-            return;
-          }
-          if (act === 'save-config') {
-            saveCurrentConfig().then(function (w) {
-              var mName = w.mode === 'weboffice' ? 'WebOffice 回调模式' : (w.mode === 'personal' ? '个人版官方 Skill' : 'WPS 365 OAuth 模式');
-              if (w.ready) {
-                finishReady(w, '金山在线文档配置已保存并就绪（' + mName + '）');
-              } else {
-                toast('已保存并切换至「' + mName + '」，请继续完成登录/授权', 'ok');
-              }
-            }).catch(function (err) { toast(err.message, 'err'); });
-            return;
-          }
-          if (act === 'disconnect') {
-            var targetMode = activeMode === 'personal' ? 'personal' : (activeMode === 'kdocs' ? 'kdocs' : '');
-            var tip = targetMode === 'personal'
-              ? '确定要断开当前金山文档个人版（官方 Skill）授权吗？本地邮件与已保存文件不受影响。'
-              : '确定要断开当前 WPS 365 开放平台授权吗？本地邮件与已保存文件不受影响。';
-            confirmBox('断开金山文档授权', tip, function () {
-              api('/api/wps/disconnect', { method: 'POST', body: { mode: targetMode } }).then(function (data) {
-                applyStatus(data.wps || {}, true);
-                toast('已断开金山文档授权', 'ok');
-              }).catch(function (err) { toast(err.message, 'err'); });
-            });
-            return;
-          }
-          if (act === 'kdocs-auto' || act === 'kdocs-loopback') {
-            var redirectUri = act === 'kdocs-auto'
-              ? (((wEl('kdocsRedirectUri') && wEl('kdocsRedirectUri').value.trim()) || (location.origin + '/api/wps/oauth/callback')))
-              : 'http://127.0.0.1';
-            saveCurrentConfig().then(function () {
-              return api('/api/wps/oauth/web/start', { method: 'POST', body: { redirect_uri: redirectUri } });
-            }).then(function (res) {
-              lastOAuthState = res.state || '';
-              lastOAuthRedirect = res.redirect_uri || redirectUri;
-              var box = wEl('kdocsLinkBox');
-              if (box) {
-                box.innerHTML = '<div class="hint" style="margin:0">' +
-                  '已生成授权链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开 WPS 授权页</a>' +
-                  (act === 'kdocs-loopback'
-                    ? '。授权后浏览器会跳转到 <code>http://127.0.0.1/?code=...&state=...</code>，请直接复制<b>完整地址栏链接</b>粘贴到下方输入框并点「确认绑定」。'
-                    : '。授权完成后窗口会自动通知本页并关闭（本弹窗也会自动轮询授权状态）。') +
-                  '</div>';
-              }
-              if (act === 'kdocs-auto') startOAuthStatusPoll();
-              try { window.open(res.auth_url, '_blank', 'noopener'); } catch (e) { /* 忽略弹窗拦截 */ }
-            }).catch(function (err) { toast(err.message, 'err'); });
-            return;
-          }
-          if (act === 'kdocs-exchange') {
-            var rawInput = (wEl('kdocsCodeInput') && wEl('kdocsCodeInput').value.trim()) || '';
-            if (!rawInput) { toast('请先粘贴授权回调链接或授权码', 'err'); return; }
-            api('/api/wps/oauth/web/exchange', {
-              method: 'POST',
-              body: {
-                code_or_url: rawInput,
-                redirect_uri: lastOAuthRedirect || '',
-                state: lastOAuthState || '',
-                verify_state: true
-              }
-            }).then(function (data) {
-              finishReady(data.wps || {}, '金山文档账号绑定成功');
-            }).catch(function (err) { toast(err.message, 'err'); });
-          }
+      function saveCurrentConfig() {
+        var folderVal = activeMode === 'personal'
+          ? ((wEl('personalFolder') && wEl('personalFolder').value.trim()) || (wEl('kdocsFolder') && wEl('kdocsFolder').value.trim()) || 'FeiniuMail 在线编辑')
+          : ((wEl('kdocsFolder') && wEl('kdocsFolder').value.trim()) || (wEl('personalFolder') && wEl('personalFolder').value.trim()) || 'FeiniuMail 在线编辑');
+        var body = {
+          mode: activeMode,
+          personal_cli_path: (wEl('personalCliPath') && wEl('personalCliPath').value.trim()) || '',
+          kdocs_app_id: (wEl('kdocsAppId') && wEl('kdocsAppId').value.trim()) || '',
+          kdocs_folder_name: folderVal,
+          kdocs_scopes: (wEl('kdocsScopes') && wEl('kdocsScopes').value.trim()) || '',
+          kdocs_redirect_uri: (wEl('kdocsRedirectUri') && wEl('kdocsRedirectUri').value.trim()) || '',
+          weboffice_app_id: (wEl('woAppId') && wEl('woAppId').value.trim()) || '',
+          weboffice_callback_base: (wEl('woCallbackBase') && wEl('woCallbackBase').value.trim()) || '',
+          weboffice_domain: (wEl('woDomain') && wEl('woDomain').value.trim()) || 'https://o.wpsgo.com',
+          weboffice_jssdk_url: (wEl('woJssdkUrl') && wEl('woJssdkUrl').value.trim()) || '',
+          default_save_subfolder: (wEl('saveSubfolder') && wEl('saveSubfolder').value.trim()) || '编辑保存',
+          proxy_url: (wEl('proxyUrl') && wEl('proxyUrl').value.trim()) || ''
+        };
+        var kKey = wEl('kdocsAppKey') ? wEl('kdocsAppKey').value.trim() : '';
+        var woSec = wEl('woAppSecret') ? wEl('woAppSecret').value.trim() : '';
+        var pSid = wEl('personalSid') ? wEl('personalSid').value.trim() : '';
+        if (kKey) body.kdocs_app_key = kKey;
+        if (woSec) body.weboffice_app_secret = woSec;
+        if (pSid) body.personal_wps_sid = pSid;
+        return api('/api/wps/config', { method: 'POST', body: body }).then(function (data) {
+          if (wEl('kdocsAppKey')) wEl('kdocsAppKey').value = '';
+          if (wEl('woAppSecret')) wEl('woAppSecret').value = '';
+          if (wEl('personalSid')) wEl('personalSid').value = '';
+          applyStatus(data.wps || {}, true);
+          return data.wps || {};
         });
       }
+
+      function finishReady(w, msg) {
+        stopWatchers();
+        applyStatus(w);
+        toast(msg || '金山在线文档已就绪', 'ok');
+        var cur = getWorkTab(tabId);
+        var cb = (cur && cur._setupCtx && typeof cur._setupCtx.onReady === 'function')
+          ? cur._setupCtx.onReady
+          : null;
+        if (cur && cur._setupCtx) cur._setupCtx.onReady = null;
+        if (cb) {
+          closeWorkTab(tabId);
+          cb(w);
+        }
+      }
+
+      function handleAuthNotify(data) {
+        if (!data || data.type !== 'fnmail-wps-auth') return;
+        if (data.ok) {
+          api('/api/wps/status').then(function (res) {
+            finishReady(res.wps || {}, '金山文档授权成功' + ((res.wps && res.wps.user_name) ? '：' + res.wps.user_name : ''));
+          }).catch(function () {});
+        } else {
+          if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+          toast(data.message || '金山文档授权失败', 'err');
+        }
+      }
+
+      function startOAuthStatusPoll() {
+        if (oauthPollTimer) { clearInterval(oauthPollTimer); oauthPollTimer = null; }
+        var startedAt = Date.now();
+        oauthPollTimer = setInterval(function () {
+          if (Date.now() - startedAt > 180000) {
+            clearInterval(oauthPollTimer);
+            oauthPollTimer = null;
+            return;
+          }
+          api('/api/wps/status').then(function (res) {
+            if (res && res.wps && res.wps.kdocs_authorized) {
+              finishReady(res.wps, '金山文档授权成功' + (res.wps.user_name ? '：' + res.wps.user_name : ''));
+            }
+          }).catch(function () {});
+        }, 2500);
+      }
+
+      function startPersonalLoginPoll() {
+        if (personalPollTimer) { clearInterval(personalPollTimer); personalPollTimer = null; }
+        var startedAt = Date.now();
+        personalPollTimer = setInterval(function () {
+          if (Date.now() - startedAt > 310000) {
+            clearInterval(personalPollTimer);
+            personalPollTimer = null;
+            return;
+          }
+          api('/api/wps/personal/login/poll', { method: 'POST', body: {} }).then(function (res) {
+            if (res.status === 'authorized') {
+              clearInterval(personalPollTimer);
+              personalPollTimer = null;
+              finishReady(res.wps || {}, '金山文档个人版登录成功' + ((res.wps && res.wps.personal_user_name) ? '：' + res.wps.personal_user_name : ''));
+            } else if (res.status === 'error') {
+              clearInterval(personalPollTimer);
+              personalPollTimer = null;
+              var box = wEl('personalLoginBox');
+              if (box) box.innerHTML = '<div class="hint" style="color:#c0392b;margin:0">' + esc(res.error || '登录未完成') + '</div>';
+              toast(res.error || '金山文档个人版登录未完成', 'err');
+            } else if (res.auth_url) {
+              var pBox = wEl('personalLoginBox');
+              if (pBox && pBox.innerHTML.indexOf(res.auth_url) < 0) {
+                pBox.innerHTML = '<div class="hint" style="margin:0">已生成登录链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开金山文档个人账号登录页</a>（完成后本页自动绑定）</div>';
+              }
+            }
+          }).catch(function () {});
+        }, 2500);
+      }
+
+      var cbInput = wEl('woCallbackBase');
+      if (cbInput) cbInput.addEventListener('input', updateGatewayPreview);
+
+      api('/api/wps/status').then(function (data) { applyStatus(data.wps || {}); }).catch(function (err) {
+        toast(err.message, 'err');
+      });
+
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        msgHandler = function (event) {
+          if (event.origin !== location.origin) return;
+          handleAuthNotify(event.data);
+        };
+        window.addEventListener('message', msgHandler);
+      }
+      if (typeof BroadcastChannel === 'function') {
+        try {
+          authBc = new BroadcastChannel('fnmail-wps-auth');
+          authBc.onmessage = function (ev) { handleAuthNotify(ev && ev.data); };
+        } catch (e) { authBc = null; }
+      }
+
+      wrapper.addEventListener('click', function (event) {
+        var mBtn = event.target.closest('[data-wmode]');
+        if (mBtn) { switchMode(mBtn.dataset.wmode); return; }
+
+        var actBtn = event.target.closest('[data-wact]');
+        if (!actBtn) return;
+        var act = actBtn.dataset.wact;
+
+        if (act === 'switch-personal') {
+          switchMode('personal');
+          return;
+        }
+        if (act === 'personal-install-cli') {
+          var origTxt = actBtn.textContent;
+          actBtn.disabled = true;
+          actBtn.textContent = '正在下载并校验…';
+          saveCurrentConfig().then(function () {
+            return api('/api/wps/personal/cli/install', { method: 'POST', body: { force: false } });
+          }).then(function (res) {
+            actBtn.disabled = false;
+            actBtn.textContent = origTxt;
+            applyStatus(res.wps || {}, true);
+            toast('官方 kdocs-cli 组件已就绪', 'ok');
+          }).catch(function (err) {
+            actBtn.disabled = false;
+            actBtn.textContent = origTxt;
+            toast(err.message, 'err');
+          });
+          return;
+        }
+        if (act === 'personal-login') {
+          var loginOrig = actBtn.textContent;
+          actBtn.disabled = true;
+          actBtn.textContent = '正在准备登录…';
+          var lBox = wEl('personalLoginBox');
+          if (lBox) lBox.innerHTML = '<div class="hint" style="margin:0">正在准备官方组件并发起个人账号登录…</div>';
+          saveCurrentConfig().then(function () {
+            return api('/api/wps/personal/login/start', { method: 'POST', body: {} });
+          }).then(function (res) {
+            actBtn.disabled = false;
+            actBtn.textContent = loginOrig;
+            if (res.status === 'authorized') {
+              finishReady(res.wps || {}, '金山文档个人版登录成功');
+              return;
+            }
+            if (lBox) {
+              lBox.innerHTML = '<div class="hint" style="margin:0">' +
+                (res.auth_url
+                  ? '已生成登录链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开金山文档个人账号授权页</a>。'
+                  : '正在等待官方授权链接生成…') +
+                '请使用普通 <b>WPS 个人账号</b>确认授权，完成后本页会自动绑定。</div>';
+            }
+            startPersonalLoginPoll();
+            if (res.auth_url) {
+              try { window.open(res.auth_url, '_blank', 'noopener'); } catch (e) { /* 忽略弹窗拦截 */ }
+            }
+          }).catch(function (err) {
+            actBtn.disabled = false;
+            actBtn.textContent = loginOrig;
+            if (lBox) lBox.innerHTML = '<div class="hint" style="color:#c0392b;margin:0">' + esc(err.message) + '</div>';
+            toast(err.message, 'err');
+          });
+          return;
+        }
+        if (act === 'personal-save-token') {
+          var tokVal = (wEl('personalToken') && wEl('personalToken').value.trim()) || '';
+          if (!tokVal) { toast('请先粘贴「金山文档Skill」Token', 'err'); return; }
+          var sidVal = (wEl('personalSid') && wEl('personalSid').value.trim()) || '';
+          var folderVal = (wEl('personalFolder') && wEl('personalFolder').value.trim()) || '';
+          var tokOrig = actBtn.textContent;
+          actBtn.disabled = true;
+          actBtn.textContent = '正在验证…';
+          saveCurrentConfig().then(function () {
+            return api('/api/wps/personal/token', {
+              method: 'POST',
+              body: { token: tokVal, wps_sid: sidVal, kdocs_folder_name: folderVal }
+            });
+          }).then(function (data) {
+            actBtn.disabled = false;
+            actBtn.textContent = tokOrig;
+            if (wEl('personalToken')) wEl('personalToken').value = '';
+            if (wEl('personalSid')) wEl('personalSid').value = '';
+            finishReady(data.wps || {}, '金山文档个人版 Token 验证并绑定成功');
+          }).catch(function (err) {
+            actBtn.disabled = false;
+            actBtn.textContent = tokOrig;
+            toast(err.message, 'err');
+          });
+          return;
+        }
+        if (act === 'personal-save-sid') {
+          var updSid = (wEl('personalSid') && wEl('personalSid').value.trim()) || '';
+          if (!updSid) { toast('请先输入 wps_sid 值', 'err'); return; }
+          api('/api/wps/personal/token', { method: 'POST', body: { wps_sid: updSid } }).then(function (data) {
+            if (wEl('personalSid')) wEl('personalSid').value = '';
+            applyStatus(data.wps || {}, true);
+            toast('已加密保存 wps_sid', 'ok');
+          }).catch(function (err) { toast(err.message, 'err'); });
+          return;
+        }
+        if (act === 'personal-clear-sid') {
+          api('/api/wps/personal/token', { method: 'POST', body: { clear_wps_sid: true } }).then(function (data) {
+            applyStatus(data.wps || {}, true);
+            toast('已清除 wps_sid', 'ok');
+          }).catch(function (err) { toast(err.message, 'err'); });
+          return;
+        }
+        if (act === 'fill-kdocs-redirect') {
+          if (wEl('kdocsRedirectUri')) wEl('kdocsRedirectUri').value = location.origin + '/api/wps/oauth/callback';
+          return;
+        }
+        if (act === 'fill-origin') {
+          if (wEl('woCallbackBase')) wEl('woCallbackBase').value = location.origin;
+          updateGatewayPreview();
+          return;
+        }
+        if (act === 'copy-gateway') {
+          var gw = updateGatewayPreview();
+          if (!gw) { toast('请先填写公网回调基础地址', 'err'); return; }
+          copyText(gw).then(function () { toast('已复制回调网关地址', 'ok'); }).catch(function () { toast('复制失败，请手动复制', 'err'); });
+          return;
+        }
+        if (act === 'copy-probe') {
+          var pid = (wEl('probeIdCode') && wEl('probeIdCode').textContent) || 'fnmailprobe1';
+          copyText(pid).then(function () { toast('已复制调试文件 ID：' + pid, 'ok'); }).catch(function () { toast('复制失败，请手动复制', 'err'); });
+          return;
+        }
+        if (act === 'save-config') {
+          saveCurrentConfig().then(function (w) {
+            var mName = w.mode === 'weboffice' ? 'WebOffice 回调模式' : (w.mode === 'personal' ? '个人版官方 Skill' : 'WPS 365 OAuth 模式');
+            if (w.ready) {
+              finishReady(w, '金山在线文档配置已保存并就绪（' + mName + '）');
+            } else {
+              toast('已保存并切换至「' + mName + '」，请继续完成登录/授权', 'ok');
+            }
+          }).catch(function (err) { toast(err.message, 'err'); });
+          return;
+        }
+        if (act === 'disconnect') {
+          var targetMode = activeMode === 'personal' ? 'personal' : (activeMode === 'kdocs' ? 'kdocs' : '');
+          var tip = targetMode === 'personal'
+            ? '确定要断开当前金山文档个人版（官方 Skill）授权吗？本地邮件与已保存文件不受影响。'
+            : '确定要断开当前 WPS 365 开放平台授权吗？本地邮件与已保存文件不受影响。';
+          confirmBox('断开金山文档授权', tip, function () {
+            api('/api/wps/disconnect', { method: 'POST', body: { mode: targetMode } }).then(function (data) {
+              applyStatus(data.wps || {}, true);
+              toast('已断开金山文档授权', 'ok');
+            }).catch(function (err) { toast(err.message, 'err'); });
+          });
+          return;
+        }
+        if (act === 'kdocs-auto' || act === 'kdocs-loopback') {
+          var redirectUri = act === 'kdocs-auto'
+            ? (((wEl('kdocsRedirectUri') && wEl('kdocsRedirectUri').value.trim()) || (location.origin + '/api/wps/oauth/callback')))
+            : 'http://127.0.0.1';
+          saveCurrentConfig().then(function () {
+            return api('/api/wps/oauth/web/start', { method: 'POST', body: { redirect_uri: redirectUri } });
+          }).then(function (res) {
+            lastOAuthState = res.state || '';
+            lastOAuthRedirect = res.redirect_uri || redirectUri;
+            var box = wEl('kdocsLinkBox');
+            if (box) {
+              box.innerHTML = '<div class="hint" style="margin:0">' +
+                '已生成授权链接：<a href="' + esc(res.auth_url) + '" target="_blank" rel="noopener">↗ 点击在新窗口打开 WPS 授权页</a>' +
+                (act === 'kdocs-loopback'
+                  ? '。授权后浏览器会跳转到 <code>http://127.0.0.1/?code=...&state=...</code>，请直接复制<b>完整地址栏链接</b>粘贴到下方输入框并点「确认绑定」。'
+                  : '。授权完成后窗口会自动通知本页并关闭（本页也会自动轮询授权状态）。') +
+                '</div>';
+            }
+            if (act === 'kdocs-auto') startOAuthStatusPoll();
+            try { window.open(res.auth_url, '_blank', 'noopener'); } catch (e) { /* 忽略弹窗拦截 */ }
+          }).catch(function (err) { toast(err.message, 'err'); });
+          return;
+        }
+        if (act === 'kdocs-exchange') {
+          var rawInput = (wEl('kdocsCodeInput') && wEl('kdocsCodeInput').value.trim()) || '';
+          if (!rawInput) { toast('请先粘贴授权回调链接或授权码', 'err'); return; }
+          api('/api/wps/oauth/web/exchange', {
+            method: 'POST',
+            body: {
+              code_or_url: rawInput,
+              redirect_uri: lastOAuthRedirect || '',
+              state: lastOAuthState || '',
+              verify_state: true
+            }
+          }).then(function (data) {
+            finishReady(data.wps || {}, '金山文档账号绑定成功');
+          }).catch(function (err) { toast(err.message, 'err'); });
+        }
+      });
     }
-  );
+  });
+  return opened;
 }
+
+var openWpsSetupModal = openWpsSetupTab;
 
 function openWpsSaveNasModal(sessionData, exportExt, exportFilename, onSaved) {
   var defaultSub = (sessionData && sessionData.default_save_subfolder) ||
@@ -6326,17 +6576,32 @@ function openWpsOfficeTab(opts) {
   var label = opts.name || '附件';
   if (!messageId || partIndex === undefined || partIndex === null) {
     toast('缺少原邮件附件信息，无法打开金山在线文档', 'err');
-    return;
+    return null;
   }
 
   var knownWps = state.boot && state.boot.wps;
   if (knownWps && !knownWps.ready) {
-    openWpsSetupModal(function () { openWpsOfficeTab(opts); });
-    return;
+    openWpsSetupTab({
+      pendingName: label,
+      onReady: function () { openWpsOfficeTab(opts); }
+    });
+    return null;
   }
 
   var tabKey = 'wps-office:' + messageId + ':' + partIndex;
   var sdkInstance = null;
+  var embedCleanup = null;
+
+  function cleanupStage() {
+    if (embedCleanup) {
+      try { embedCleanup(); } catch (e) { /* 忽略 */ }
+      embedCleanup = null;
+    }
+    if (sdkInstance && typeof sdkInstance.destroy === 'function') {
+      try { sdkInstance.destroy(); } catch (e) { /* 忽略 */ }
+    }
+    sdkInstance = null;
+  }
 
   var opened = openWorkTab({
     key: tabKey,
@@ -6353,15 +6618,9 @@ function openWpsOfficeTab(opts) {
       '  <div class="spacer"></div>' +
       '</div>' +
       '<div class="google-stage"><div class="preview-status">正在准备金山在线文档会话，请稍候…</div></div>',
-    onClose: function () {
-      if (sdkInstance && typeof sdkInstance.destroy === 'function') {
-        try { sdkInstance.destroy(); } catch (e) { /* 忽略 */ }
-      }
-      sdkInstance = null;
-    },
+    onClose: cleanupStage,
     onMount: function (panel, tabId) {
       var sessionData = null;
-      var viewMode = 'edit';
       var lastSaved = null;
 
       function woEl(name) { return $('[data-wo-el="' + name + '"]', panel); }
@@ -6376,95 +6635,44 @@ function openWpsOfficeTab(opts) {
         return { format: fmt, filename: fname };
       }
 
-      function destroySdk() {
-        if (sdkInstance && typeof sdkInstance.destroy === 'function') {
-          try { sdkInstance.destroy(); } catch (e) { /* 忽略 */ }
-        }
-        sdkInstance = null;
-      }
-
       function renderStage() {
         var stage = $('.google-stage', panel);
         if (!stage || !sessionData) return;
-        destroySdk();
+        cleanupStage();
         var s = sessionData.session;
-        stage.classList.toggle('is-frame', viewMode === 'edit');
-        $$('[data-wo-view]', panel).forEach(function (b) {
-          b.classList.toggle('is-active', b.dataset.woView === viewMode);
-        });
-
-        if (viewMode === 'edit') {
-          var isWoSdk = sessionData.mode === 'weboffice' && !!sessionData.weboffice_jssdk_url;
-          if (isWoSdk) {
-            stage.innerHTML = '<div class="wps-jssdk-mount" data-wo-el="sdkMount"><div class="preview-status">正在加载 WPS WebOffice SDK…</div></div>';
-            var mountNode = woEl('sdkMount');
-            loadWpsJsSdk(sessionData.weboffice_jssdk_url).then(function (sdk) {
-              if (!mountNode) return;
-              mountNode.innerHTML = '';
-              sdkInstance = sdk.init({
-                officeType: sessionData.session.office_type || 'w',
-                appId: sessionData.weboffice_app_id,
-                fileId: sessionData.session.wps_file_id,
-                token: sessionData.weboffice_token || '',
-                mount: mountNode
-              });
-            }).catch(function (err) {
-              if (stage) {
-                stage.innerHTML =
-                  '<div class="google-frame-tip">' +
-                  '  <span>JSSDK 加载失败（' + esc(err.message) + '），已自动切换为直链内嵌视图。</span>' +
-                  '  <div class="spacer"></div>' +
-                  '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开</a>' +
-                  '</div>' +
-                  '<iframe class="google-office-frame" allow="clipboard-read; clipboard-write; fullscreen" src="' + esc(s.edit_url) + '"></iframe>';
-              }
-            });
-            return;
+        var isWoSdk = sessionData.mode === 'weboffice' && !!sessionData.weboffice_jssdk_url;
+        if (isWoSdk) {
+          if (stage.classList && typeof stage.classList.add === 'function') {
+            stage.classList.add('is-frame');
           }
-          stage.innerHTML =
-            '<div class="google-frame-tip">' +
-            '  <span>' + (sessionData.mode === 'weboffice'
-              ? '当前为 WPS WebOffice 在线编辑（文件原件保存在 NAS 本地，Ctrl+S 或自动存盘会回调写回 NAS）。'
-              : (sessionData.mode === 'personal'
-                ? '当前为金山文档个人版（官方 Skill）在线编辑。若浏览器拦截跨站 Cookie 导致提示登录，请点击右侧在新窗口打开。'
-                : '当前为 WPS 365 云文档在线编辑。若浏览器拦截跨站 Cookie 导致提示登录，请点击右侧在新窗口打开。')) + '</span>' +
-            '  <div class="spacer"></div>' +
-            '  <a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开金山文档</a>' +
-            '</div>' +
-            '<iframe class="google-office-frame" allow="clipboard-read; clipboard-write; fullscreen" src="' + esc(s.edit_url) + '"></iframe>';
+          stage.innerHTML = '<div class="wps-jssdk-mount" data-wo-el="sdkMount"><div class="preview-status">正在加载 WPS WebOffice SDK…</div></div>';
+          var mountNode = woEl('sdkMount');
+          loadWpsJsSdk(sessionData.weboffice_jssdk_url).then(function (sdk) {
+            if (!mountNode) return;
+            mountNode.innerHTML = '';
+            sdkInstance = sdk.init({
+              officeType: sessionData.session.office_type || 'w',
+              appId: sessionData.weboffice_app_id,
+              fileId: sessionData.session.wps_file_id,
+              token: sessionData.weboffice_token || '',
+              mount: mountNode
+            });
+          }).catch(function (err) {
+            renderOfficeErrorPage(stage, {
+              suiteName: '金山在线文档',
+              reason: 'WebOffice JSSDK 加载失败：' + (err && err.message ? err.message : err),
+              externalUrl: s.edit_url || '',
+              actAttr: 'data-wo-act'
+            });
+          });
           return;
         }
-
-        var savedHtml = '';
-        if (lastSaved) {
-          savedHtml =
-            '<div class="google-saved-banner">' +
-            '  <span>✅ 已保存到 NAS：<code>fnmail/mailbox/' + esc(lastSaved.rel_path) + '</code>（' + esc(fmtSize(lastSaved.size)) + '）</span>' +
-            '  <div class="spacer"></div>' +
-            '  <button class="btn small" data-wo-act="open-nas-file">用 NAS 默认应用打开</button>' +
-            '</div>';
-        }
-        var modeDesc = sessionData.mode === 'weboffice'
-          ? '已接入 <b>WPS WebOffice 回调模式</b>：文件直接存储在 NAS 本地（当前版本 v' + esc(s.version || 1) + '），编辑保存后自动生成新版本。'
-          : (sessionData.mode === 'personal'
-            ? '已通过官方 <b>金山文档个人版 Skill</b> 上传至你的个人云盘，编辑时自动实时保存。'
-            : '已上传至你的 <b>WPS 365 云文档</b>，编辑时自动实时保存。');
-        stage.innerHTML =
-          '<div class="google-launch-card">' +
-          '  <h4>' + esc(s.wps_icon || '📄') + ' ' + esc(s.cur_filename || s.orig_filename) + '</h4>' +
-          '  <p>' + modeDesc + '</p>' +
-          '  <ol class="google-launch-steps">' +
-          '    <li>在「内嵌」视图或新窗口中使用金山在线文档查看、批注或编辑附件。</li>' +
-          '    <li>编辑保存完成后，直接在上方工具栏点击 <b>保存到本地</b>、<b>存到 NAS</b> 或 <b>用附件回复 / 发信</b>。</li>' +
-          '    <li>无需保留在线副本时，可在右上角「⋯ 更多」中选择「清理在线副本」。</li>' +
-          '  </ol>' +
-          '  <div class="google-launch-btns">' +
-          '    <a class="btn primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 在新窗口打开金山文档</a>' +
-          '    <button class="btn" data-wo-view="edit">📝 切换到内嵌编辑视图</button>' +
-          '    <button class="btn ghost" data-wo-act="sync">🔄 刷新版本状态</button>' +
-          '  </div>' +
-          savedHtml +
-          '</div>';
+        embedCleanup = mountOfficeIframe(stage, {
+          suiteName: '金山在线文档',
+          embedUrl: s.edit_url || '',
+          externalUrl: s.edit_url || '',
+          actAttr: 'data-wo-act'
+        });
       }
 
       function renderWorkspace(data) {
@@ -6491,10 +6699,6 @@ function openWpsOfficeTab(opts) {
           '  <strong data-wo-el="docTitle" title="' + esc(displayName) + '">' + esc(displayName) + '</strong>' +
           '</div>' +
           '<span class="google-meta" data-wo-el="metaText">' + esc(metaPieces.join(' · ')) + '</span>' +
-          '<div class="google-view-switch">' +
-          '  <button type="button" data-wo-view="edit">内嵌</button>' +
-          '  <button type="button" data-wo-view="deck">面板</button>' +
-          '</div>' +
           '<div class="spacer"></div>' +
           '<div class="google-export-inline">' +
           '  <select data-wo-el="exportFmt" title="导出格式">' +
@@ -6504,9 +6708,9 @@ function openWpsOfficeTab(opts) {
           '  </select>' +
           '  <input data-wo-el="exportName" type="text" value="' + esc(defName) + '" title="导出文件名">' +
           '</div>' +
-          '<a class="btn small primary" href="' + esc(s.edit_url) + '" target="_blank" rel="noopener">↗ 新窗口打开</a>' +
           '<button type="button" class="btn small netease-outline" data-wo-act="download">⬇ 保存到本地</button>' +
           '<button type="button" class="btn small" data-wo-act="save-nas">💾 存到 NAS</button>' +
+          '<button type="button" class="btn small" data-wo-el="openNasBtn" data-wo-act="open-nas-file" style="' + (lastSaved ? '' : 'display:none') + '">📂 用 NAS 打开</button>' +
           '<div class="dd-wrap is-right">' +
           '  <button type="button" class="btn small" data-dd-toggle="1">✉ 用附件回复 / 发信 <span class="dd-caret">▾</span></button>' +
           '  <div class="dd-menu">' +
@@ -6515,21 +6719,44 @@ function openWpsOfficeTab(opts) {
           '    <button type="button" class="dd-item" data-wo-act="new-mail">✉ 发起新邮件</button>' +
           '  </div>' +
           '</div>' +
+          '<button type="button" class="btn small ghost" data-wo-act="embed-error">内嵌打不开？</button>' +
           '<div class="dd-wrap is-right">' +
           '  <button type="button" class="btn small" data-dd-toggle="1" title="更多操作">⋯ 更多 <span class="dd-caret">▾</span></button>' +
           '  <div class="dd-menu">' +
+          '    <a class="dd-item" href="' + esc(s.edit_url || '') + '" target="_blank" rel="noopener">↗ 在独立窗口打开</a>' +
           '    <button type="button" class="dd-item" data-wo-act="sync">🔄 刷新版本状态</button>' +
           '    <button type="button" class="dd-item" data-wo-act="reupload">⤴ 重新载入原附件</button>' +
-          '    <button type="button" class="dd-item" data-wo-act="open-setup">⚙️ 金山文档设置</button>' +
+          '    <button type="button" class="dd-item" data-wo-act="open-setup">⚙️ 金山文档配置教程</button>' +
           '    <div class="dd-sep"></div>' +
           '    <button type="button" class="dd-item danger" data-wo-act="delete-cloud">🗑 清理在线副本</button>' +
           '  </div>' +
           '</div>';
 
+        var fmtSel = woEl('exportFmt');
+        var nameInput = woEl('exportName');
+        if (fmtSel && nameInput) {
+          fmtSel.addEventListener('change', function () {
+            nameInput.value = replaceFileExt(nameInput.value || displayName, fmtSel.value);
+          });
+        }
         renderStage();
       }
 
+      function redirectToSetup(cb) {
+        if (!state.boot) state.boot = {};
+        if (state.boot.wps) state.boot.wps.ready = false;
+        cleanupStage();
+        if (!sessionData) {
+          closeWorkTab(tabId);
+        }
+        openWpsSetupTab({
+          pendingName: label,
+          onReady: cb || function () { openWpsOfficeTab(opts); }
+        });
+      }
+
       function loadSession(forceNew) {
+        cleanupStage();
         var stage = $('.google-stage', panel);
         if (stage) {
           stage.classList.remove('is-frame');
@@ -6542,15 +6769,17 @@ function openWpsOfficeTab(opts) {
           renderWorkspace(data);
         }).catch(function (err) {
           if (err && err.status === 401) {
-            openWpsSetupModal(function () { loadSession(forceNew); });
+            redirectToSetup(sessionData ? function () { loadSession(forceNew); } : null);
+            toast(err.message || '请先完成金山在线文档配置或登录', 'err');
+            return;
           }
           if (stage) {
-            stage.innerHTML =
-              '<div class="preview-status err">' + esc(err.message || '打开金山在线文档失败') +
-              '<div style="margin-top:12px">' +
-              '  <button class="btn small primary" data-wo-act="open-setup">检查金山文档配置</button> ' +
-              '  <button class="btn small" data-wo-act="retry">重试</button>' +
-              '</div></div>';
+            renderOfficeErrorPage(stage, {
+              suiteName: '金山在线文档',
+              reason: err.message || '打开金山在线文档失败',
+              externalUrl: (sessionData && sessionData.session && sessionData.session.edit_url) || '',
+              actAttr: 'data-wo-act'
+            });
           }
           toast(err.message, 'err');
         });
@@ -6607,19 +6836,35 @@ function openWpsOfficeTab(opts) {
       }
 
       panel.addEventListener('click', function (event) {
-        var viewBtn = event.target.closest('[data-wo-view]');
-        if (viewBtn && sessionData) {
-          viewMode = viewBtn.dataset.woView;
-          renderStage();
-          return;
-        }
         var actBtn = event.target.closest('[data-wo-act]');
         if (!actBtn) return;
         var act = actBtn.dataset.woAct;
-        if (act === 'open-setup') { openWpsSetupModal(function () { loadSession(false); }); return; }
-        if (act === 'retry') { loadSession(false); return; }
+        if (act === 'open-setup') {
+          openWpsSetupTab({
+            pendingName: label,
+            onReady: function () { loadSession(false); }
+          });
+          return;
+        }
+        if (act === 'retry') {
+          if (sessionData) renderStage();
+          else loadSession(false);
+          return;
+        }
         if (!sessionData) return;
 
+        if (act === 'embed-error') {
+          cleanupStage();
+          var stg = $('.google-stage', panel);
+          var s = sessionData.session;
+          renderOfficeErrorPage(stg, {
+            suiteName: '金山在线文档',
+            reason: '浏览器拦截了跨站第三方登录 Cookie，或目标页面拒绝在 iframe 中内嵌显示',
+            externalUrl: s.edit_url || '',
+            actAttr: 'data-wo-act'
+          });
+          return;
+        }
         if (act === 'sync') {
           api('/api/wps/sessions/' + sessionData.session.id + '?sync=1').then(function (data) {
             renderWorkspace(data);
@@ -6651,7 +6896,8 @@ function openWpsOfficeTab(opts) {
           var sExp = currentExport();
           openWpsSaveNasModal(sessionData, sExp.format, sExp.filename, function (res) {
             lastSaved = res;
-            if (viewMode === 'deck') renderStage();
+            var openNasBtn = woEl('openNasBtn');
+            if (openNasBtn) openNasBtn.style.display = '';
           });
           return;
         }
@@ -6687,15 +6933,22 @@ function openWpsOfficeTab(opts) {
         api('/api/wps/status').then(function (res) {
           updateWpsStatusState(res.wps || {});
           if (!res.wps || !res.wps.ready) {
-            openWpsSetupModal(function () { loadSession(false); });
-            var stage = $('.google-stage', panel);
-            if (stage) {
-              stage.innerHTML = '<div class="preview-status">请先在弹出的窗口中完成金山在线文档配置或授权。</div>';
-            }
+            redirectToSetup(function () { openWpsOfficeTab(opts); });
             return;
           }
           loadSession(false);
-        }).catch(function (err) { toast(err.message, 'err'); });
+        }).catch(function (err) {
+          var stage = $('.google-stage', panel);
+          if (stage) {
+            renderOfficeErrorPage(stage, {
+              suiteName: '金山在线文档',
+              reason: err.message || '读取金山文档配置状态失败',
+              externalUrl: '',
+              actAttr: 'data-wo-act'
+            });
+          }
+          toast(err.message, 'err');
+        });
       } else {
         loadSession(false);
       }
@@ -6707,7 +6960,7 @@ function openWpsOfficeTab(opts) {
 if (typeof window !== 'undefined') {
   window.FnmailWpsOffice = {
     open: openWpsOfficeTab,
-    openSetup: openWpsSetupModal
+    openSetup: openWpsSetupTab
   };
 }
 
@@ -6738,7 +6991,7 @@ function openToolsTab() {
       '    <div class="card-title">金山在线文档 (WPS)</div>' +
       '    <div data-tool-el="wpsStatusBox">' + wpsStatusHtml(wpsState) + '</div>' +
       '    <div class="field-row" style="margin-top:10px;flex-wrap:wrap;gap:8px">' +
-      '      <button class="btn primary" data-act="wps-setup" style="flex:0 0 auto">配置 / 授权金山文档</button>' +
+      '      <button class="btn primary" data-act="wps-setup" style="flex:0 0 auto">配置教程 / 授权金山文档</button>' +
       '      <button class="btn" data-act="wps-refresh" style="flex:0 0 auto">刷新状态</button>' +
       '      <button class="btn danger" data-act="wps-disconnect" style="flex:0 0 auto;' + (wpsState.authorized ? '' : 'display:none') + '">断开云盘授权</button>' +
       '    </div>' +
@@ -6747,7 +7000,7 @@ function openToolsTab() {
       '    <div class="card-title">Google 在线 Office 套件</div>' +
       '    <div data-tool-el="googleStatusBox">' + googleStatusHtml(googleState) + '</div>' +
       '    <div class="field-row" style="margin-top:10px;flex-wrap:wrap;gap:8px">' +
-      '      <button class="btn primary" data-act="google-setup" style="flex:0 0 auto">配置 / 授权 Google 账号</button>' +
+      '      <button class="btn primary" data-act="google-setup" style="flex:0 0 auto">配置教程 / 授权 Google 账号</button>' +
       '      <button class="btn" data-act="google-refresh" style="flex:0 0 auto">刷新状态</button>' +
       '      <button class="btn danger" data-act="google-disconnect" style="flex:0 0 auto;' + (googleState.authorized ? '' : 'display:none') + '">断开授权</button>' +
       '    </div>' +

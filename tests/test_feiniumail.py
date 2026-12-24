@@ -794,6 +794,7 @@ function makeClassList(el) {
 }
 
 function makeEl(tag, id) {
+  let _html = '';
   const el = {
     tagName: String(tag || 'div').toUpperCase(),
     id: id || '',
@@ -803,11 +804,14 @@ function makeEl(tag, id) {
     style: {},
     children: [],
     parentNode: null,
-    innerHTML: '',
     textContent: '',
     value: '',
     checked: false,
     scrollHeight: 24,
+    _qsCache: {},
+    _listeners: {},
+    get innerHTML() { return _html; },
+    set innerHTML(v) { _html = String(v == null ? '' : v); this.children = []; this._qsCache = {}; },
     setAttribute(k, v) { this.attrs[k] = String(v); },
     getAttribute(k) { return this.attrs[k] || null; },
     appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
@@ -817,16 +821,28 @@ function makeEl(tag, id) {
       child.parentNode = null;
     },
     remove() { if (this.parentNode) this.parentNode.removeChild(this); },
-    addEventListener() {},
+    addEventListener(type, fn) {
+      if (!this._listeners[type]) this._listeners[type] = [];
+      this._listeners[type].push(fn);
+    },
+    dispatchEvent(typeOrEv) {
+      const type = typeof typeOrEv === 'string' ? typeOrEv : (typeOrEv && typeOrEv.type);
+      const list = this._listeners[type] || [];
+      for (const fn of list) fn(typeof typeOrEv === 'string' ? { type } : typeOrEv);
+    },
     querySelector(sel) {
       if (sel === '#listPane') return byId.listPane;
       if (sel === '.preview-stage' || sel === '.read-body' || sel === '.reader-tab-head' ||
           sel === '.editor-toolbar' || sel === '.google-stage' || sel === '.google-bar' ||
           sel.startsWith('[data-cmp-el=') || sel.startsWith('[data-tbl-el=') ||
-          sel.startsWith('[data-wo-el=')) {
-        const node = makeEl('div');
-        node.parentNode = this;
-        return node;
+          sel.startsWith('[data-wo-el=') || sel.startsWith('[data-go-el=') ||
+          sel.startsWith('[data-gset=') || sel.startsWith('[data-wset=')) {
+        if (!this._qsCache[sel]) {
+          const node = makeEl('div');
+          node.parentNode = this;
+          this._qsCache[sel] = node;
+        }
+        return this._qsCache[sel];
       }
       return null;
     },
@@ -847,6 +863,8 @@ const byId = {
 byId.tabPanels.appendChild(byId.emptyWorkspace);
 
 let destroyedCount = 0;
+let mockGoogleReady = true;
+let mockWpsReady = true;
 const win = {
   self: 1,
   top: 1,
@@ -874,9 +892,9 @@ const fetchMock = (url) => {
   const u = String(url);
   let payload = { items: [], total: 0, page: 1, size: 50 };
   if (u.includes('/api/google/status')) {
-    payload = { google: { configured: true, authorized: true, user_email: 'u@g.com' } };
+    payload = { google: { configured: mockGoogleReady, authorized: mockGoogleReady, user_email: mockGoogleReady ? 'u@g.com' : '' } };
   } else if (u.includes('/api/wps/status')) {
-    payload = { wps: { mode: 'kdocs', configured: true, ready: true, authorized: true, user_name: 'WPS用户' } };
+    payload = { wps: { mode: mockWpsReady ? 'kdocs' : 'personal', configured: mockWpsReady, ready: mockWpsReady, authorized: mockWpsReady, user_name: mockWpsReady ? 'WPS用户' : '' } };
   } else if (u.includes('/wps-open')) {
     payload = {
       reused: false,
@@ -1100,6 +1118,27 @@ vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
   if (wpsCssMatch && /display\s*:\s*flex/i.test(wpsCssMatch[1])) {
     throw new Error('.wps-office-tab must not declare display: flex (causes 50/50 split screen)');
   }
+  const setupCssMatch = cssText.match(/\.setup-guide-tab\s*\{([^}]*)\}/);
+  if (setupCssMatch && /display\s*:\s*flex/i.test(setupCssMatch[1])) {
+    throw new Error('.setup-guide-tab must not declare display: flex (causes 50/50 split screen)');
+  }
+  if (goTab.panel.innerHTML.includes('google-view-switch') || goTab.panel.innerHTML.includes('google-launch-card')) {
+    throw new Error('Google Office tab must not render legacy view switcher or launch card');
+  }
+  const goStage = goTab.panel.querySelector('.google-stage');
+  if (!goStage.classList.contains('is-frame')) {
+    throw new Error('Google Office tab must default to embedded iframe mode (.is-frame)');
+  }
+  const goIframe = goStage.children.find((c) => c.tagName === 'IFRAME');
+  if (!goIframe || goIframe.className !== 'google-office-frame') {
+    throw new Error('Google Office tab must mount iframe.google-office-frame by default');
+  }
+  goIframe.dispatchEvent('error');
+  if (!goStage.innerHTML.includes('office-error-page') ||
+      !goStage.innerHTML.includes('在独立窗口打开文档') ||
+      !goStage.innerHTML.includes('https://docs.google.com/spreadsheets/d/1/edit')) {
+    throw new Error('Google iframe error must show office-error-page with standalone open link');
+  }
   if (typeof win.FnmailWpsOffice !== 'object' || typeof win.FnmailWpsOffice.open !== 'function') {
     throw new Error('FnmailWpsOffice API missing');
   }
@@ -1110,12 +1149,59 @@ vm.runInContext(fs.readFileSync(%s, 'utf8'), ctx);
   if (!wpsTab || wpsTab.title !== '金山文档：预算.xlsx' || !wpsTab.panel.classList.contains('is-active')) {
     throw new Error('WPS Office tab should have title 金山文档：预算.xlsx and become active: ' + JSON.stringify(wpsTab && wpsTab.title));
   }
+  if (wpsTab.panel.innerHTML.includes('google-view-switch') || wpsTab.panel.innerHTML.includes('google-launch-card')) {
+    throw new Error('WPS Office tab must not render legacy view switcher or launch card');
+  }
+  const wpsStage = wpsTab.panel.querySelector('.google-stage');
+  if (!wpsStage.classList.contains('is-frame')) {
+    throw new Error('WPS Office tab must default to embedded iframe mode (.is-frame)');
+  }
+  const wpsIframe = wpsStage.children.find((c) => c.tagName === 'IFRAME');
+  if (!wpsIframe || wpsIframe.className !== 'google-office-frame') {
+    throw new Error('WPS Office tab must mount iframe.google-office-frame by default');
+  }
+  wpsIframe.dispatchEvent('error');
+  if (!wpsStage.innerHTML.includes('office-error-page') ||
+      !wpsStage.innerHTML.includes('在独立窗口打开文档') ||
+      !wpsStage.innerHTML.includes('https://www.kdocs.cn/l/abc')) {
+    throw new Error('WPS iframe error must show office-error-page with standalone open link');
+  }
   if (readerTab.panel.style.display !== 'none' || !readerTab.panel.hidden ||
       goTab.panel.style.display !== 'none' || !goTab.panel.hidden) {
     throw new Error('Reader and Google Office panels must stay hidden when WPS Office tab is active');
   }
   win.FnmailTabs.close(wpsTab.id);
   win.FnmailTabs.close(goTab.id);
+
+  // 7. 未配置时自动跳转配置教程全屏标签页（并携带待打开文件名提示）
+  mockWpsReady = false;
+  ctx.state.boot.wps = { ready: false, configured: false, mode: 'personal' };
+  win.FnmailWpsOffice.open({ messageId: 101, partIndex: 2, accountId: 1, name: '待配文档.docx' });
+  if (win.FnmailTabs.findByKey('wps-office:101:2')) {
+    throw new Error('Unconfigured WPS open must not create office tab');
+  }
+  const wpsSetupTab = win.FnmailTabs.findByKey('view:wps-setup');
+  if (!wpsSetupTab || !wpsSetupTab.panel.classList.contains('is-active') ||
+      wpsSetupTab.title !== '金山文档配置教程' ||
+      !wpsSetupTab.panel.innerHTML.includes('待配文档.docx')) {
+    throw new Error('Unconfigured WPS open must redirect to 金山文档配置教程 tab with pending filename');
+  }
+
+  mockGoogleReady = false;
+  ctx.state.boot.google = { authorized: false, configured: false };
+  win.FnmailGoogleOffice.open({ messageId: 101, partIndex: 2, accountId: 1, name: '待配表格.xlsx' });
+  if (win.FnmailTabs.findByKey('google-office:101:2')) {
+    throw new Error('Unconfigured Google open must not create office tab');
+  }
+  const goSetupTab = win.FnmailTabs.findByKey('view:google-setup');
+  if (!goSetupTab || !goSetupTab.panel.classList.contains('is-active') ||
+      goSetupTab.title !== 'Google 文档配置教程' ||
+      !goSetupTab.panel.innerHTML.includes('待配表格.xlsx')) {
+    throw new Error('Unconfigured Google open must redirect to Google 文档配置教程 tab with pending filename');
+  }
+  await new Promise((r) => setTimeout(r, 15));
+  win.FnmailTabs.close(wpsSetupTab.id);
+  win.FnmailTabs.close(goSetupTab.id);
   console.log('MULTITAB_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
 """ % (json.dumps(preview_js), json.dumps(app_js), json.dumps(os.path.join(REPO_ROOT, "fnmail", "app", "www", "style.css")))

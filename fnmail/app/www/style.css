@@ -1950,6 +1950,110 @@ table.simple .nowrap { white-space: nowrap; }
 .oauth-guide ol { margin: 8px 0 0; padding-left: 18px; }
 .google-status-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; font-size: 13px; }
 
+.setup-guide-tab { background: var(--bg); }
+.setup-guide-wrap {
+  max-width: 880px;
+  width: 100%;
+  margin: 0 auto;
+  padding-bottom: 32px;
+}
+.setup-pending-banner {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+  background: #eff6ff;
+  color: #1e40af;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.setup-step-box {
+  margin: 10px 0 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.75;
+}
+.setup-step-box h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: var(--text);
+}
+.setup-step-box ol {
+  margin: 0;
+  padding-left: 20px;
+}
+.setup-step-box li + li { margin-top: 4px; }
+.setup-guide-foot {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.office-frame-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, .94);
+  color: var(--text-2);
+  font-size: 13px;
+  z-index: 2;
+  pointer-events: none;
+}
+.office-error-page {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  background: var(--bg);
+}
+.office-error-card {
+  max-width: 560px;
+  width: 100%;
+  padding: 28px 30px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, .06);
+  text-align: center;
+}
+.office-error-card h3 {
+  margin: 0 0 12px;
+  font-size: 17px;
+  color: #0f172a;
+}
+.office-error-reason {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #991b1b;
+  font-size: 12.5px;
+  line-height: 1.6;
+  text-align: left;
+  word-break: break-word;
+}
+.office-error-card p {
+  margin: 0 0 18px;
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.7;
+}
+.office-error-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
 /* ---------------------------------------------------------------- 小窗口与手机适配 */
 
 @media (max-width: 1020px) {
